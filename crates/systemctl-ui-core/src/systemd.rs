@@ -388,7 +388,7 @@ pub fn unit_origin(unit: &UnitWithStatus, info: &UnitRuntimeInfo) -> UnitOrigin 
   classify_unit_origin(unit.scope, &info.fragment_path, &info.source_path, info.transient)
 }
 
-fn parse_timer_schedules(value: &str) -> Vec<String> {
+pub(crate) fn parse_timer_schedules(value: &str) -> Vec<String> {
   value
     .split(" }")
     .filter_map(|entry| {

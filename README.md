@@ -88,6 +88,45 @@ mkdir ~/.config/nushell/completions
 systemctl-tui completions nushell | save -f ~/.config/nushell/completions/systemctl-tui.nu
 ```
 
+## About this fork
+
+This is a fork of [rgwood/systemctl-tui](https://github.com/rgwood/systemctl-tui) that starts with the units you wrote yourself. It adds:
+
+- [Filtering by user and origin](#whose-units-are-listed)
+- [Services and their timers in one row](#timers)
+- `Ctrl+J` / `Ctrl+K` to move through the units and `Ctrl+O` to open the selected unit's logs in a pager, all without leaving the search bar
+
+The packages and install commands above are the original's. To install the fork, run:
+
+```sh
+cargo install --locked --git https://github.com/joshualiangxy/systemctl-tui systemctl-tui
+```
+
+## Whose units are listed
+
+At first the list has only units that run as you, and leaves out units that came with packages. Its title says how many are hidden.
+
+- Press `u` (or `F3`, which also works while searching) to choose another user, or all of them. System units run as root unless their unit file says otherwise.
+- Press `p` (or `F4`) to show or hide package units: those that aren't from a file someone put in `/etc/systemd/system`, `/etc/systemd/user` or `~/.config/systemd/user`. That includes units that systemd generates.
+
+To start with other choices, pass `--user` and `--packages`:
+
+```sh
+# Root's units, without those from packages
+systemctl-tui --user root
+
+# Everything
+systemctl-tui --user all --packages
+```
+
+`--filter` and `--limit-units` only pick from the units these leave in, so add `--user all --packages` to look for a unit anywhere on the system.
+
+## Timers
+
+A service with a timer is one row, with the schedule beside its name: `daily 08:00`, `Mon 13:00`, `every 1d`. `(off)` means that the timer isn't running. The details pane has the full schedule and the next and last runs, and the service's menu (`enter`) also has commands to start, stop, enable, disable, edit and view the timer.
+
+A timer has its own row, marked `[T]`, when the unit it starts isn't listed.
+
 ## Filtering by status
 
 Press `f` to filter the unit list by type, activation, enablement and load state. To start with a filter already applied, pass `--filter`:

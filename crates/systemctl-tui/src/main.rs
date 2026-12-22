@@ -2,8 +2,8 @@ use anyhow::Result;
 use clap::{builder::PossibleValuesParser, builder::TypedValueParser, CommandFactory, Parser, Subcommand, ValueEnum};
 use systemctl_tui::{
   app::App,
-  components::home::{LogOrder, UnitStatus},
-  remote_picker, ssh, systemd,
+  components::home::{Home, LogOrder, PackageUnits, UnitStatus, UserFilter},
+  remote_picker, ssh, systemd, unit_details,
   utils::{get_data_dir, initialize_logging, initialize_panic_handler, version},
 };
 
@@ -48,6 +48,18 @@ struct Args {
       .map(|label| UnitStatus::from_label(&label).expect("clap only accepts known labels")),
   )]
   filter: Vec<UnitStatus>,
+  /// Only show units that run as this user, or `all`. Defaults to you (with `--host`, to the user
+  /// you log in as)
+  ///
+  /// You can still choose another user in the TUI (`u`). System units run as root unless their unit
+  /// file says otherwise.
+  #[clap(short, long, value_parser = parse_user_filter)]
+  user: Option<UserFilter>,
+  /// Also show units that came with packages, rather than only those written for this machine
+  ///
+  /// You can still show or hide them in the TUI (`p`). They include units that systemd generates.
+  #[clap(short, long)]
+  packages: bool,
   /// Order used to display service logs
   #[clap(long, value_enum, default_value_t = CliLogOrder::NewestFirst)]
   log_order: CliLogOrder,
@@ -109,6 +121,14 @@ impl From<CliLogOrder> for LogOrder {
       CliLogOrder::NewestFirst => LogOrder::NewestFirst,
       CliLogOrder::OldestFirst => LogOrder::OldestFirst,
     }
+  }
+}
+
+fn parse_user_filter(user: &str) -> Result<UserFilter, String> {
+  match user {
+    "" => Err("give a user name, or `all`".into()),
+    "all" => Ok(UserFilter::All),
+    user => Ok(UserFilter::Only(user.into())),
   }
 }
 
@@ -175,8 +195,14 @@ async fn main() -> Result<()> {
     }
   }
 
-  let mut app = App::new(scope, args.limit_units, args.log_order.into(), &args.filter)?;
-  let result = app.run().await;
+  let home = Home::new(scope, &args.limit_units, args.log_order.into()).with_status_filter(&args.filter);
+  let package_units = if args.packages { PackageUnits::Shown } else { PackageUnits::Hidden };
+  let result = async {
+    let current_user = unit_details::current_user()?;
+    let user_filter = args.user.unwrap_or_else(|| UserFilter::Only(current_user.clone()));
+    App::new(home.with_owner_filter(current_user, user_filter, package_units)).run().await
+  }
+  .await;
   ssh::teardown();
   result?;
 
@@ -219,6 +245,15 @@ mod tests {
   fn filter_accepts_comma_separated_and_repeated_values() {
     let args = Args::try_parse_from(["systemctl-tui", "--filter", "failed,timers", "-f", "not-found"]).unwrap();
     assert_eq!(args.filter, [UnitStatus::Failed, UnitStatus::Timer, UnitStatus::NotFound]);
+  }
+
+  #[test]
+  fn user_accepts_a_name_or_all() {
+    let user = |args: &[&str]| Args::try_parse_from([&["systemctl-tui"], args].concat()).map(|args| args.user).ok();
+    assert_eq!(user(&[]), Some(None));
+    assert_eq!(user(&["--user", "alice"]), Some(Some(UserFilter::Only("alice".into()))));
+    assert_eq!(user(&["-u", "all"]), Some(Some(UserFilter::All)));
+    assert_eq!(user(&["--user", ""]), None);
   }
 
   #[test]

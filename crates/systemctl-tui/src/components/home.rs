@@ -21,18 +21,23 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use tui_input::{backend::crossterm::EventHandler, Input};
 
-use std::{collections::HashSet, process::Stdio, time::Duration};
+use std::{
+  collections::{HashMap, HashSet},
+  process::Stdio,
+  time::Duration,
+};
 
 use super::{block_title, logger::Logger, Component, Frame};
 use crate::{
   action::Action,
   ansi::{AnsiColor, AnsiStyle},
-  format::{format_bytes, format_duration, format_systemd_timestamp},
+  format::{format_bytes, format_duration, format_systemd_timestamp, summarize_schedules},
   journal::{parse_json_log_line, LogEntry},
   systemd::{
     self, diagnose_missing_logs, parse_journalctl_error, Scope, UnitFile, UnitId, UnitKind, UnitRuntimeInfo, UnitScope,
     UnitWithStatus,
   },
+  unit_details::{self, UnitDetails},
 };
 
 #[derive(Debug, Default, Copy, Clone, PartialEq)]
@@ -46,6 +51,7 @@ pub enum Mode {
   Error,
   SignalMenu,
   StatusFilter,
+  UserMenu,
   UnitExplanation,
   CommandPalette,
 }
@@ -259,11 +265,70 @@ impl Theme {
   }
 }
 
-/// A unit with fuzzy match indices for highlighting
+/// Whose units to list, by the user each unit runs as.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UserFilter {
+  #[default]
+  All,
+  Only(String),
+}
+
+/// Whether to list units that nobody wrote for this machine: those that came with packages, and
+/// those systemd generates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PackageUnits {
+  #[default]
+  Shown,
+  Hidden,
+}
+
+/// A row of the units list
 #[derive(Clone)]
 pub struct MatchedUnit {
   pub unit: UnitWithStatus,
+  /// Fuzzy match indices for highlighting
   pub match_indices: Vec<usize>,
+  /// The timers that start this unit. Those that would be listed themselves are part of this row
+  /// instead of having their own.
+  pub timers: Vec<UnitTimer>,
+}
+
+impl MatchedUnit {
+  pub fn new(unit: UnitWithStatus) -> Self {
+    Self { unit, match_indices: vec![], timers: vec![] }
+  }
+
+  /// When the unit's timers start it, shortened to fit in the list. `None` without timers.
+  fn schedule_summary(&self) -> Option<String> {
+    (!self.timers.is_empty()).then(|| self.timers.iter().map(UnitTimer::summary).join(", "))
+  }
+}
+
+/// A timer that starts another unit
+#[derive(Clone)]
+pub struct UnitTimer {
+  pub unit: UnitWithStatus,
+  /// Its schedules as unit file directives, e.g. `OnCalendar=*-*-* 08:00:00`
+  pub schedules: Vec<String>,
+}
+
+impl UnitTimer {
+  fn summary(&self) -> String {
+    let schedule = summarize_schedules(&self.schedules);
+    if self.unit.is_active() {
+      schedule
+    } else if self.unit.is_failed() {
+      format!("{schedule} (failed)")
+    } else {
+      format!("{schedule} (off)")
+    }
+  }
+}
+
+/// The unit whose logs and details to load, and the timers that start it
+pub struct SelectedUnit {
+  pub unit: UnitId,
+  pub timers: Vec<UnitId>,
 }
 
 #[derive(Default)]
@@ -284,6 +349,8 @@ pub struct Home {
   pub follow_logs: bool,
   /// Runtime info for the currently selected unit, fetched lazily after selection
   pub runtime_info: Option<UnitRuntimeInfo>,
+  /// Runtime info for the timers that start the selected unit, fetched along with its own
+  pub timer_info: HashMap<UnitId, UnitRuntimeInfo>,
   pub mode: Mode,
   pub previous_mode: Option<Mode>,
   pub filter_return_mode: Mode,
@@ -297,13 +364,22 @@ pub struct Home {
   pub error_message: String,
   pub refresh_error_shown: bool,
   pub action_tx: Option<mpsc::UnboundedSender<Action>>,
-  pub journalctl_tx: Option<std::sync::mpsc::Sender<UnitId>>,
+  pub journalctl_tx: Option<std::sync::mpsc::Sender<SelectedUnit>>,
   pub fuzzy_matcher: SkimMatcherV2,
   pub filtered_statuses: HashSet<UnitStatus>,
   pub filter_cursor: usize,
-  /// Number of units excluded by the status filter (before fuzzy search),
-  /// shown in the services panel title.
-  pub status_hidden_count: usize,
+  /// Whose units are listed
+  pub user_filter: UserFilter,
+  /// Whether units that nobody wrote for this machine are listed
+  pub package_units: PackageUnits,
+  /// Who the user manager's units run as
+  pub current_user: String,
+  /// Each unit's user, origin and timer schedules. `None` until they're first loaded, soon after
+  /// startup.
+  pub unit_details: Option<HashMap<UnitId, UnitDetails>>,
+  /// Number of units excluded by the filters (before fuzzy search), shown in the services panel
+  /// title.
+  pub hidden_count: usize,
   /// Inner (border-excluded) area of the logs panel, as of the most recent render.
   pub logs_panel_inner: Rect,
   /// Area of the services list panel, as of the most recent render.
@@ -480,6 +556,15 @@ impl Home {
     self
   }
 
+  /// Start with only `user`'s units, and with or without package units. The user can still change
+  /// both in the UI.
+  pub fn with_owner_filter(mut self, current_user: String, user: UserFilter, package_units: PackageUnits) -> Self {
+    self.current_user = current_user;
+    self.user_filter = user;
+    self.package_units = package_units;
+    self
+  }
+
   fn reset_logs_viewport(&mut self) {
     self.follow_logs = true;
     self.logs_scroll_offset = match self.log_order {
@@ -593,6 +678,10 @@ impl Home {
       }
     }
 
+    for (index, timer) in selected.timers.iter().enumerate() {
+      menu_items.extend(timer_menu_items(timer, selected.timers.len(), index));
+    }
+
     if !is_template {
       menu_items.push(MenuItem::new(
         "Open logs in pager",
@@ -637,6 +726,16 @@ impl Home {
     commands.extend([
       CommandItem::new("Search units", "Units", "Ctrl+F or /", vec![Action::EnterMode(Mode::Search)]),
       CommandItem::new("Filter units", "Units", "F2", vec![Action::EnterMode(Mode::StatusFilter)]),
+      CommandItem::new("Choose whose units to show", "Units", "F3", vec![Action::EnterMode(Mode::UserMenu)]),
+      CommandItem::new(
+        match self.package_units {
+          PackageUnits::Shown => "Hide package units",
+          PackageUnits::Hidden => "Show package units",
+        },
+        "Units",
+        "F4",
+        vec![Action::TogglePackageUnits],
+      ),
       CommandItem::new("Refresh units", "Units", "", vec![Action::RefreshServices, Action::RefreshUnitFiles]),
       CommandItem::new("Reverse log order", "Logs", "Ctrl+R", vec![Action::ToggleLogOrder, Action::Render]),
     ]);
@@ -767,6 +866,12 @@ impl Home {
     }
     info!("Updated units in {:?}", now.elapsed());
 
+    let has_new_units =
+      self.unit_details.as_ref().is_some_and(|details| self.all_units.keys().any(|id| !details.contains_key(id)));
+    if let (true, Some(tx)) = (has_new_units, &self.action_tx) {
+      let _ = tx.send(Action::RefreshUnitDetails);
+    }
+
     let now = std::time::Instant::now();
     self.refresh_filtered_units();
     info!("Filtered units in {:?}", now.elapsed());
@@ -775,6 +880,7 @@ impl Home {
   pub fn next(&mut self) {
     self.logs = vec![];
     self.runtime_info = None;
+    self.timer_info.clear();
     self.filtered_units.next();
     self.get_logs();
     self.reset_logs_viewport();
@@ -783,6 +889,7 @@ impl Home {
   pub fn previous(&mut self) {
     self.logs = vec![];
     self.runtime_info = None;
+    self.timer_info.clear();
     self.filtered_units.previous();
     self.get_logs();
     self.reset_logs_viewport();
@@ -792,6 +899,7 @@ impl Home {
     if refresh_logs {
       self.logs = vec![];
       self.runtime_info = None;
+      self.timer_info.clear();
     }
     self.filtered_units.select(index);
     if refresh_logs {
@@ -803,6 +911,7 @@ impl Home {
   pub fn unselect(&mut self) {
     self.logs = vec![];
     self.runtime_info = None;
+    self.timer_info.clear();
     self.filtered_units.unselect();
   }
 
@@ -858,8 +967,9 @@ impl Home {
 
   pub fn get_logs(&mut self) {
     if let Some(selected) = self.filtered_units.selected() {
-      let unit_id = selected.unit.id();
-      if let Err(e) = self.journalctl_tx.as_ref().unwrap().send(unit_id) {
+      let timers = selected.timers.iter().map(|timer| timer.unit.id()).collect();
+      let selected = SelectedUnit { unit: selected.unit.id(), timers };
+      if let Err(e) = self.journalctl_tx.as_ref().unwrap().send(selected) {
         warn!("Error sending unit name to journalctl thread: {}", e);
       }
     } else {
@@ -867,54 +977,141 @@ impl Home {
     }
   }
 
+  fn passes_status_filter(&self, unit: &UnitWithStatus) -> bool {
+    let passes_form = !unit.is_template() || self.filtered_statuses.contains(&UnitStatus::Template);
+    let passes_type = self.filtered_statuses.contains(&UnitStatus::unit_kind_bucket(unit.kind()));
+    let passes_activation = self.filtered_statuses.contains(&UnitStatus::activation_bucket(&unit.activation_state));
+
+    let passes_enablement = match unit.enablement_state.as_deref() {
+      // Enablement state not loaded yet — don't filter on it
+      None => true,
+      Some(state) => match UnitStatus::enablement_bucket(state) {
+        // Unknown state — don't filter on it
+        None => true,
+        Some(bucket) => self.filtered_statuses.contains(&bucket),
+      },
+    };
+
+    let passes_load = self.filtered_statuses.contains(&UnitStatus::load_bucket(&unit.load_state));
+
+    passes_form && passes_type && passes_activation && passes_enablement && passes_load
+  }
+
+  /// Units whose details aren't loaded yet only pass if neither filter is on. Otherwise every unit
+  /// on the machine would flash up at startup.
+  fn passes_owner_filter(&self, unit: &UnitId, user: &UserFilter) -> bool {
+    let details = self.unit_details.as_ref().and_then(|details| details.get(unit));
+    let passes_user = match user {
+      UserFilter::All => true,
+      UserFilter::Only(user) => details.is_some_and(|details| details.run_as == *user),
+    };
+    let passes_origin = match self.package_units {
+      PackageUnits::Shown => true,
+      PackageUnits::Hidden => details.is_some_and(|details| details.is_local),
+    };
+    passes_user && passes_origin
+  }
+
+  /// The rows to list for `user` before any search, and how many units the filters exclude. A timer
+  /// is folded into the row of the unit it starts, if that unit is listed.
+  fn listed_units(&self, user: &UserFilter) -> (Vec<MatchedUnit>, usize) {
+    let visible: IndexMap<&UnitId, &UnitWithStatus> = self
+      .all_units
+      .iter()
+      .filter(|(id, unit)| self.passes_status_filter(unit) && self.passes_owner_filter(id, user))
+      .collect();
+
+    let mut timers: HashMap<UnitId, Vec<UnitTimer>> = HashMap::new();
+    let mut folded: HashSet<&UnitId> = HashSet::new();
+    for (id, details) in self.unit_details.iter().flatten() {
+      let Some((triggers, unit)) = details.triggers.as_ref().zip(self.all_units.get(id)) else { continue };
+      let triggers = UnitId { name: triggers.clone(), scope: id.scope };
+      if visible.contains_key(&triggers) {
+        folded.insert(id);
+        timers
+          .entry(triggers)
+          .or_default()
+          .push(UnitTimer { unit: unit.clone(), schedules: details.schedules.clone() });
+      }
+    }
+
+    let rows = visible
+      .iter()
+      .filter(|(id, _)| !folded.contains(*id))
+      .map(|(id, unit)| {
+        let mut timers = timers.remove(*id).unwrap_or_default();
+        timers.sort_by(|a, b| a.unit.name.cmp(&b.unit.name));
+        MatchedUnit { timers, ..MatchedUnit::new((*unit).clone()) }
+      })
+      .collect();
+    (rows, self.all_units.len() - visible.len())
+  }
+
+  /// The menu of whose units to show: everyone, the current user, then each other user with units
+  /// to list under the other filters.
+  fn user_menu_items(&self) -> Vec<MenuItem> {
+    let others = self.unit_details.iter().flatten().map(|(_, details)| details.run_as.as_str());
+    let others = others.filter(|user| !user.is_empty() && *user != self.current_user).unique().sorted();
+    let users = others.map(|user| UserFilter::Only(user.to_string()));
+    [UserFilter::All, UserFilter::Only(self.current_user.clone())]
+      .into_iter()
+      .chain(users)
+      .filter_map(|user| {
+        let count = self.listed_units(&user).0.len();
+        let always_offered =
+          user == UserFilter::All || user == self.user_filter || user == UserFilter::Only(self.current_user.clone());
+        (count > 0 || always_offered).then(|| {
+          let name = match &user {
+            UserFilter::All => "all users",
+            UserFilter::Only(user) => user,
+          };
+          MenuItem::new(&format!("{name} ({count})"), Action::SetUserFilter(user.clone()), None)
+        })
+      })
+      .collect()
+  }
+
+  /// Open the selected unit's logs in the pager, once there are any to show.
+  fn open_logs(&mut self) -> Vec<Action> {
+    if self.logs.is_empty() {
+      if self.filtered_units.selected().is_some() {
+        self.show_toast("Logs are still loading");
+      }
+      return vec![Action::Render];
+    }
+    vec![Action::OpenLogsInPager { logs: self.logs_for_pager() }]
+  }
+
   pub fn refresh_filtered_units(&mut self) {
     let previously_selected = self.selected_service();
     let previous_unit_ids: Vec<_> = self.filtered_units.items.iter().map(|m| m.unit.id()).collect();
     let search_value = self.input.value();
-    let status_filtered_units: Vec<_> = self
-      .all_units
-      .values()
-      .filter(|u| {
-        let passes_form = !u.is_template() || self.filtered_statuses.contains(&UnitStatus::Template);
-        let passes_type = self.filtered_statuses.contains(&UnitStatus::unit_kind_bucket(u.kind()));
-        let passes_activation = self.filtered_statuses.contains(&UnitStatus::activation_bucket(&u.activation_state));
-
-        let passes_enablement = match u.enablement_state.as_deref() {
-          // Enablement state not loaded yet — don't filter on it
-          None => true,
-          Some(state) => match UnitStatus::enablement_bucket(state) {
-            // Unknown state — don't filter on it
-            None => true,
-            Some(bucket) => self.filtered_statuses.contains(&bucket),
-          },
-        };
-
-        let passes_load = self.filtered_statuses.contains(&UnitStatus::load_bucket(&u.load_state));
-
-        passes_form && passes_type && passes_activation && passes_enablement && passes_load
-      })
-      .collect();
-    self.status_hidden_count = self.all_units.len() - status_filtered_units.len();
+    let (listed_units, hidden_count) = self.listed_units(&self.user_filter);
 
     let matching: Vec<MatchedUnit> = if search_value.is_empty() {
       // No search - return all units without highlighting
-      status_filtered_units.into_iter().map(|u| MatchedUnit { unit: u.clone(), match_indices: vec![] }).collect()
+      listed_units
     } else {
       // Fuzzy match with indices for highlighting
-      let mut scored: Vec<(i64, MatchedUnit)> = status_filtered_units
+      let mut scored: Vec<(i64, MatchedUnit)> = listed_units
         .into_iter()
-        .filter_map(|u| {
-          let short_name = u.short_name();
-          let matched = self.fuzzy_matcher.fuzzy_indices(short_name, search_value).or_else(|| {
-            // The suffix is intentionally hidden in the list, so only consider
-            // it when the query explicitly looks like a full unit name. This
-            // keeps ordinary queries such as "ser" from matching every service.
-            search_value.contains('.').then(|| self.fuzzy_matcher.fuzzy_indices(&u.name, search_value)).flatten()
-          });
-          matched.map(|(score, indices)| {
-            let visible_indices = indices.into_iter().filter(|&index| index < short_name.len()).collect();
-            (score, MatchedUnit { unit: u.clone(), match_indices: visible_indices })
-          })
+        .filter_map(|mut row| {
+          let short_name = row.unit.short_name();
+          let match_name = |unit: &UnitWithStatus| {
+            self.fuzzy_matcher.fuzzy_indices(unit.short_name(), search_value).or_else(|| {
+              // The suffix is intentionally hidden in the list, so only consider
+              // it when the query explicitly looks like a full unit name. This
+              // keeps ordinary queries such as "ser" from matching every service.
+              search_value.contains('.').then(|| self.fuzzy_matcher.fuzzy_indices(&unit.name, search_value)).flatten()
+            })
+          };
+          let (score, indices) = match_name(&row.unit).or_else(|| {
+            // A timer in its unit's row can still be found by its own name, but there's nothing
+            // to highlight
+            row.timers.iter().filter_map(|timer| match_name(&timer.unit)).max().map(|(score, _)| (score, vec![]))
+          })?;
+          row.match_indices = indices.into_iter().filter(|&index| index < short_name.len()).collect();
+          Some((score, row))
         })
         .collect();
 
@@ -922,6 +1119,7 @@ impl Home {
       scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
       scored.into_iter().map(|(_, m)| m).collect()
     };
+    self.hidden_count = hidden_count;
 
     let matching_unit_ids: Vec<_> = matching.iter().map(|m| m.unit.id()).collect();
     self.filtered_units.items = matching;
@@ -1019,6 +1217,20 @@ impl Home {
     self.filtered_statuses.len() != UnitStatus::ALL.len()
   }
 
+  fn units_title(&self) -> String {
+    let mut title = match &self.user_filter {
+      UserFilter::All => "Units".to_string(),
+      UserFilter::Only(user) => format!("Units for {user}"),
+    };
+    let filters_by_owner = self.user_filter != UserFilter::All || self.package_units == PackageUnits::Hidden;
+    if filters_by_owner && self.unit_details.is_none() {
+      title.push_str(" (loading…)");
+    } else if filters_by_owner || self.is_status_filter_active() {
+      title.push_str(&format!(" ({} hidden)", self.hidden_count));
+    }
+    title
+  }
+
   fn toggle_filtered_status(&mut self, status: UnitStatus) {
     if !self.filtered_statuses.remove(&status) {
       self.filtered_statuses.insert(status);
@@ -1099,7 +1311,7 @@ impl Component for Home {
     self.action_tx = Some(tx.clone());
     // TODO find a better name for these. They're used to run any async data loading that needs to happen after the selection is changed,
     // not just journalctl stuff
-    let (journalctl_tx, journalctl_rx) = std::sync::mpsc::channel::<UnitId>();
+    let (journalctl_tx, journalctl_rx) = std::sync::mpsc::channel::<SelectedUnit>();
     self.journalctl_tx = Some(journalctl_tx);
 
     // TODO: move into function
@@ -1107,16 +1319,17 @@ impl Component for Home {
       let mut last_follow_handle: Option<JoinHandle<()>> = None;
 
       loop {
-        let mut unit: UnitId = match journalctl_rx.recv() {
-          Ok(unit) => unit,
+        let mut selected: SelectedUnit = match journalctl_rx.recv() {
+          Ok(selected) => selected,
           Err(_) => return,
         };
 
         // drain the channel, use the last value
-        while let Ok(service) = journalctl_rx.try_recv() {
-          info!("Skipping logs for {}...", unit.name);
-          unit = service;
+        while let Ok(newer) = journalctl_rx.try_recv() {
+          info!("Skipping logs for {}...", selected.unit.name);
+          selected = newer;
         }
+        let SelectedUnit { unit, timers } = selected;
 
         if let Some(handle) = last_follow_handle.take() {
           info!("Cancelling previous journalctl task");
@@ -1157,6 +1370,10 @@ impl Component for Home {
             let _ = tx.send(Action::Render);
             error!("Error getting unit info for {}: {}", unit.name, e);
           },
+        }
+
+        for timer in timers {
+          refresh_runtime_info(&tx, timer);
         }
 
         // First, get the N lines in a batch
@@ -1270,6 +1487,14 @@ impl Component for Home {
     if self.mode == Mode::CommandPalette {
       return match key.code {
         KeyCode::Esc => vec![Action::EnterMode(self.command_palette_return_mode)],
+        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+          self.command_items.next();
+          vec![Action::Render]
+        },
+        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+          self.command_items.previous();
+          vec![Action::Render]
+        },
         KeyCode::Down | KeyCode::Tab => {
           self.command_items.next();
           vec![Action::Render]
@@ -1303,6 +1528,22 @@ impl Component for Home {
         KeyCode::Char('u') => return vec![Action::ScrollUp(10), Action::Render],
         _ => (),
       }
+
+      // These act on the list without leaving the search bar
+      if matches!(self.mode, Mode::Search | Mode::ServiceList) {
+        match key.code {
+          KeyCode::Char('j') => {
+            self.next();
+            return vec![Action::Render];
+          },
+          KeyCode::Char('k') => {
+            self.previous();
+            return vec![Action::Render];
+          },
+          KeyCode::Char('o') => return self.open_logs(),
+          _ => (),
+        }
+      }
     }
 
     if matches!(key.code, KeyCode::Char('?')) || matches!(key.code, KeyCode::F(1)) {
@@ -1311,6 +1552,14 @@ impl Component for Home {
 
     if matches!(key.code, KeyCode::F(2)) && matches!(self.mode, Mode::Search | Mode::ServiceList) {
       return vec![Action::EnterMode(Mode::StatusFilter)];
+    }
+
+    if matches!(self.mode, Mode::Search | Mode::ServiceList) {
+      match key.code {
+        KeyCode::F(3) => return vec![Action::EnterMode(Mode::UserMenu)],
+        KeyCode::F(4) => return vec![Action::TogglePackageUnits],
+        _ => (),
+      }
     }
 
     match key.code {
@@ -1356,9 +1605,9 @@ impl Component for Home {
             }
             vec![]
           },
-          KeyCode::Char('o') => {
-            vec![Action::OpenLogsInPager { logs: self.logs_for_pager() }]
-          },
+          KeyCode::Char('o') => self.open_logs(),
+          KeyCode::Char('u') => vec![Action::EnterMode(Mode::UserMenu)],
+          KeyCode::Char('p') => vec![Action::TogglePackageUnits],
           KeyCode::Char('r') => {
             vec![Action::ToggleLogOrder, Action::Render]
           },
@@ -1464,6 +1713,21 @@ impl Component for Home {
           vec![]
         },
       },
+      Mode::UserMenu => match key.code {
+        KeyCode::Esc => vec![Action::EnterMode(self.filter_return_mode)],
+        KeyCode::Down | KeyCode::Char('j') => {
+          self.menu_items.next();
+          vec![Action::Render]
+        },
+        KeyCode::Up | KeyCode::Char('k') => {
+          self.menu_items.previous();
+          vec![Action::Render]
+        },
+        KeyCode::Enter | KeyCode::Char(' ') => {
+          self.menu_items.selected().map(|item| item.action.clone()).into_iter().collect()
+        },
+        _ => vec![],
+      },
       Mode::StatusFilter => match key.code {
         KeyCode::Esc => vec![Action::EnterMode(self.filter_return_mode)],
         KeyCode::Down | KeyCode::Char('j') => {
@@ -1567,7 +1831,8 @@ impl Component for Home {
       };
     }
 
-    if self.mode == Mode::ActionMenu || self.mode == Mode::SignalMenu {
+    if matches!(self.mode, Mode::ActionMenu | Mode::SignalMenu | Mode::UserMenu) {
+      let return_mode = if self.mode == Mode::UserMenu { self.filter_return_mode } else { Mode::ServiceList };
       let hovered_item = self.menu_item_rects.iter().find(|(rect, _)| rect.contains(pos)).map(|(_, idx)| *idx);
 
       return match mouse.kind {
@@ -1576,11 +1841,11 @@ impl Component for Home {
             self.menu_items.state.select(Some(idx));
             match self.menu_items.selected() {
               Some(i) => vec![i.action.clone()],
-              None => vec![Action::EnterMode(Mode::ServiceList)],
+              None => vec![Action::EnterMode(return_mode)],
             }
           } else if !self.menu_popup_rect.contains(pos) {
             // Clicked outside the popup: close it, same as Escape.
-            vec![Action::EnterMode(Mode::ServiceList)]
+            vec![Action::EnterMode(return_mode)]
           } else {
             vec![]
           }
@@ -1802,6 +2067,14 @@ impl Component for Home {
             self.menu_items = StatefulList::with_items(menu_items);
             self.menu_items.state.select(Some(0));
           }
+        } else if mode == Mode::UserMenu {
+          let menu_items = self.user_menu_items();
+          let selected = menu_items
+            .iter()
+            .position(|item| matches!(&item.action, Action::SetUserFilter(user) if *user == self.user_filter));
+          self.menu_items = StatefulList::with_items(menu_items);
+          self.menu_items.state.select(selected.or(Some(0)));
+          self.filter_return_mode = self.mode;
         } else if mode == Mode::StatusFilter {
           self.filter_cursor = 0;
           self.filter_return_mode = self.mode;
@@ -1864,6 +2137,8 @@ impl Component for Home {
         if let Some(selected) = self.filtered_units.selected() {
           if selected.unit.id() == unit {
             self.runtime_info = Some(*info);
+          } else if selected.timers.iter().any(|timer| timer.unit.id() == unit) {
+            self.timer_info.insert(unit, *info);
           }
         }
         if rebuild_action_menu {
@@ -1971,19 +2246,58 @@ impl Component for Home {
             },
             Err(e) => {
               error!("Failed to get unit files: {:?}", e);
+              let _ = tx.send(Action::RefreshUnitDetails);
             },
           }
         });
       },
       Action::RefreshUnitRuntimeInfo(unit) => {
         let tx = self.action_tx.clone().unwrap();
-        tokio::task::spawn_blocking(move || match systemd::get_unit_runtime_info(&unit) {
-          Ok(info) => {
-            let _ = tx.send(Action::SetUnitRuntimeInfo { unit, info: Box::new(info) });
-            let _ = tx.send(Action::Render);
-          },
-          Err(e) => error!("Failed to refresh runtime info for {}: {e}", unit.name),
+        tokio::task::spawn_blocking(move || refresh_runtime_info(&tx, unit));
+      },
+      Action::RefreshUnitDetails => {
+        let tx = self.action_tx.clone().unwrap();
+        let units = self.all_units.keys().cloned().collect_vec();
+        let current_user = self.current_user.clone();
+        tokio::task::spawn_blocking(move || {
+          let details = unit_details::get_unit_details(&units, &current_user).map_err(|e| format!("{e:#}"));
+          let _ = tx.send(Action::SetUnitDetails(details));
         });
+      },
+      Action::SetUnitDetails(Ok(details)) => {
+        self.unit_details = Some(details);
+        self.refresh_filtered_units();
+        // Units selected before their timers were known still need the timers' next runs
+        if self.timer_info.is_empty() && self.filtered_units.selected().is_some_and(|row| !row.timers.is_empty()) {
+          self.get_logs();
+        }
+        return Some(Action::Render);
+      },
+      Action::SetUnitDetails(Err(error)) => {
+        error!("Failed to get unit details: {error}");
+        // After the first time, what's already loaded still stands
+        if self.unit_details.is_none() {
+          self.unit_details = Some(HashMap::new());
+          self.user_filter = UserFilter::All;
+          self.package_units = PackageUnits::Shown;
+          self.refresh_filtered_units();
+          return Some(Action::EnterError(format!(
+            "Showing every unit, as who they run as couldn't be read:\n{error}"
+          )));
+        }
+      },
+      Action::SetUserFilter(user) => {
+        self.user_filter = user;
+        self.refresh_filtered_units();
+        return Some(Action::EnterMode(self.filter_return_mode));
+      },
+      Action::TogglePackageUnits => {
+        self.package_units = match self.package_units {
+          PackageUnits::Shown => PackageUnits::Hidden,
+          PackageUnits::Hidden => PackageUnits::Shown,
+        };
+        self.refresh_filtered_units();
+        return Some(Action::Render);
       },
       Action::RefreshStatusFilterMenu => {
         self.refresh_filtered_units();
@@ -1996,6 +2310,9 @@ impl Component for Home {
           })
           .flatten();
         self.merge_unit_files(unit_files);
+        if let Some(tx) = &self.action_tx {
+          let _ = tx.send(Action::RefreshUnitDetails);
+        }
         if let Some((unit, old_enablement)) = selected_action_unit {
           let enablement_changed =
             self.all_units.get(&unit).map(|unit| &unit.enablement_state) != Some(&old_enablement);
@@ -2066,6 +2383,13 @@ impl Component for Home {
       }
     }
 
+    // Wide terminals have room for schedules beside long unit names
+    let units_width = if main_panel.width >= 100 { 40 } else { 30 };
+    let chunks =
+      Layout::new(Direction::Horizontal, [Constraint::Min(units_width), Constraint::Percentage(100)]).split(main_panel);
+    let right_panel = chunks[1];
+    let row_width = usize::from(chunks[0].width.saturating_sub(2));
+
     let items: Vec<ListItem> = self
       .filtered_units
       .items
@@ -2082,14 +2406,11 @@ impl Component for Home {
           }
         };
 
+        let mut spans = vec![Span::styled(kind_prefix, Style::default().fg(theme.muted).add_modifier(Modifier::DIM))];
         if m.match_indices.is_empty() {
-          ListItem::new(Line::from(vec![
-            Span::styled(kind_prefix, Style::default().fg(theme.muted).add_modifier(Modifier::DIM)),
-            Span::styled(name, Style::default().fg(color)),
-          ]))
+          spans.push(Span::styled(name, Style::default().fg(color)));
         } else {
           // Build spans with highlighted matched characters
-          let mut spans = vec![Span::styled(kind_prefix, Style::default().fg(theme.muted).add_modifier(Modifier::DIM))];
           let mut last_end = 0;
 
           for &idx in &m.match_indices {
@@ -2111,8 +2432,17 @@ impl Component for Home {
           if last_end < name.len() {
             spans.push(Span::styled(&name[last_end..], Style::default().fg(color)));
           }
-          ListItem::new(Line::from(spans))
         }
+
+        if let Some(schedule) = m.schedule_summary() {
+          let free_width = row_width.saturating_sub(Line::from(spans.clone()).width() + 1);
+          let schedule = truncate_to_width(&schedule, free_width as u16);
+          let gap = free_width.saturating_sub(Line::from(schedule.as_str()).width()) + 1;
+          let color = if m.timers.iter().any(|timer| timer.unit.is_failed()) { Color::Red } else { theme.muted };
+          spans.push(Span::raw(" ".repeat(gap)));
+          spans.push(Span::styled(schedule, Style::default().fg(color).add_modifier(Modifier::DIM)));
+        }
+        ListItem::new(Line::from(spans))
       })
       .collect();
 
@@ -2127,17 +2457,9 @@ impl Component for Home {
           } else {
             Style::default()
           })
-          .title(block_title(if self.is_status_filter_active() {
-            format!("Units ({} hidden)", self.status_hidden_count)
-          } else {
-            "Units".to_string()
-          })),
+          .title(block_title(self.units_title())),
       )
       .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD));
-
-    let chunks =
-      Layout::new(Direction::Horizontal, [Constraint::Min(30), Constraint::Percentage(100)]).split(main_panel);
-    let right_panel = chunks[1];
 
     self.services_panel = chunks[0];
 
@@ -2232,6 +2554,30 @@ impl Component for Home {
         },
       ));
 
+      for timer in &m.timers {
+        let color = if timer.unit.is_active() {
+          Color::Green
+        } else if timer.unit.is_failed() {
+          Color::Red
+        } else {
+          Color::Reset
+        };
+        let mut spans = vec![
+          Span::raw(timer.unit.name.as_str()),
+          Span::styled(format!(" · {}", timer.unit.activation_state), Style::default().fg(color)),
+        ];
+        if let Some(enablement) = &timer.unit.enablement_state {
+          spans.push(Span::styled(format!(" · {enablement}"), dim));
+        }
+        rows.push(("Timer", Line::from(spans)));
+        for schedule in &timer.schedules {
+          rows.push(("Schedule", Line::from(schedule.as_str())));
+        }
+        if let Some(info) = self.timer_info.get(&timer.unit.id()) {
+          rows.extend(trigger_rows(info, is_remote));
+        }
+      }
+
       if let Some(info) = &self.runtime_info {
         if let Some(pid) = info.main_pid {
           stat_rows.push(("PID", Line::from(pid.to_string())));
@@ -2250,18 +2596,7 @@ impl Component for Home {
             .push(("Restarts", Line::from(Span::styled(restarts.to_string(), Style::default().fg(Color::Yellow)))));
         }
         if m.unit.kind() == UnitKind::Timer {
-          if let Some((absolute, relative)) =
-            info.next_elapse.as_deref().and_then(|timestamp| format_systemd_timestamp(timestamp, is_remote))
-          {
-            let relative = relative.map(|r| format!(" ({r})")).unwrap_or_default();
-            stat_rows.push(("Next trigger", Line::from(format!("{absolute}{relative}"))));
-          }
-          if let Some((absolute, relative)) =
-            info.last_trigger.as_deref().and_then(|timestamp| format_systemd_timestamp(timestamp, is_remote))
-          {
-            let relative = relative.map(|r| format!(" ({r})")).unwrap_or_default();
-            stat_rows.push(("Last trigger", Line::from(format!("{absolute}{relative}"))));
-          }
+          stat_rows.extend(trigger_rows(info, is_remote));
           if let Some(unit) = &info.triggered_unit {
             stat_rows.push(("Activates", Line::from(unit.as_str())));
           }
@@ -2397,27 +2732,6 @@ impl Component for Home {
       let hint_width = Line::from(format!("{separator}{hint}")).width() as u16;
       let description_width = panes[1].width.saturating_sub(hint_width);
       let full_description = values[0].spans.iter().map(|s| s.content.as_ref()).collect::<String>();
-
-      fn truncate_to_width(text: &str, width: u16) -> String {
-        if width == 0 {
-          return String::new();
-        }
-        if Line::from(text).width() <= width as usize {
-          return text.to_string();
-        }
-
-        let mut truncated = String::new();
-        let content_width = width.saturating_sub(1) as usize;
-        for ch in text.chars() {
-          truncated.push(ch);
-          if Line::from(truncated.as_str()).width() > content_width {
-            truncated.pop();
-            break;
-          }
-        }
-        truncated.push('…');
-        truncated
-      }
 
       let description = truncate_to_width(&full_description, description_width);
       let description_width = Line::from(description.as_str()).width() as u16;
@@ -2624,26 +2938,31 @@ impl Component for Home {
 
       let primary = |s| Span::styled(s, Style::default().fg(theme.primary));
       let help_lines = vec![
-        Line::from(""),
         Line::from(Span::styled("Shortcuts", Style::default().add_modifier(Modifier::UNDERLINED))),
-        Line::from(""),
         Line::from(vec![primary("ctrl+C"), Span::raw(" or "), primary("ctrl+Q"), Span::raw(" to quit")]),
         Line::from(vec![primary("ctrl+P"), Span::raw(" opens all commands")]),
         Line::from(vec![primary("ctrl+L"), Span::raw(" toggles the logger pane")]),
         Line::from(vec![primary("ctrl+R"), Span::raw(" reverses the log order")]),
+        Line::from(vec![primary("ctrl+O"), Span::raw(" opens the logs in a pager")]),
         Line::from(vec![primary("PageUp"), Span::raw(" / "), primary("PageDown"), Span::raw(" scroll the logs")]),
         Line::from(vec![primary("Home"), Span::raw(" / "), primary("End"), Span::raw(" scroll to top/bottom")]),
         Line::from(vec![primary("Enter"), Span::raw(" or "), primary("Space"), Span::raw(" open unit commands")]),
         Line::from(vec![primary("f"), Span::raw(" / "), primary("F2"), Span::raw(" filter units")]),
-        Line::from(vec![primary("e"), Span::raw(" edit unit (drop-in override)")]),
-        Line::from(vec![primary("E"), Span::raw(" edit full unit file")]),
+        Line::from(vec![primary("u"), Span::raw(" / "), primary("F3"), Span::raw(" choose whose units to show")]),
+        Line::from(vec![primary("p"), Span::raw(" / "), primary("F4"), Span::raw(" show/hide package units")]),
+        Line::from(vec![primary("e"), Span::raw(" / "), primary("E"), Span::raw(" edit unit (drop-in / full file)")]),
         Line::from(vec![primary("v"), Span::raw(" view unit file and drop-ins")]),
         Line::from(vec![primary("?"), Span::raw(" / "), primary("F1"), Span::raw(" open this help pane")]),
         Line::from(vec![primary("mouse"), Span::raw(": drag to select+copy logs, wheel to scroll")]),
         Line::from(""),
         Line::from(Span::styled("Vim Style Shortcuts", Style::default().add_modifier(Modifier::UNDERLINED))),
-        Line::from(""),
         Line::from(vec![primary("j"), Span::raw(" / "), primary("k"), Span::raw(" navigate down/up")]),
+        Line::from(vec![
+          primary("ctrl+J"),
+          Span::raw(" / "),
+          primary("ctrl+K"),
+          Span::raw(" the same, even in search"),
+        ]),
         Line::from(vec![primary("g"), Span::raw(" / "), primary("G"), Span::raw(" jump to first/last unit")]),
         Line::from(vec![primary("ctrl+U"), Span::raw(" / "), primary("ctrl+D"), Span::raw(" scroll the logs")]),
       ];
@@ -2733,13 +3052,16 @@ impl Component for Home {
 
     let help_line = match self.mode {
       Mode::Search => {
-        Line::from(span("Unit commands: enter | All commands: ctrl+p | Filter: F2 | Navigate: tab", theme.primary))
+        Line::from(span(
+          "Navigate: ctrl+j/k | Logs: ctrl+o | Unit commands: enter | All commands: ctrl+p | Filter: F2 | User: F3 | Packages: F4",
+          theme.primary,
+        ))
       },
       Mode::ServiceList => {
         // Editing isn't supported in remote mode yet
         let edit_help = if crate::ssh::remote_host().is_some() { "View: v" } else { "Edit: e/E | View: v" };
         let mut spans = vec![Span::styled(
-          format!("Unit commands: enter | All commands: ctrl+p | Logs: o | {edit_help} | Filter: f/F2"),
+          format!("Unit commands: enter | All commands: ctrl+p | Logs: o | {edit_help} | User: u | Packages: p | Filter: f"),
           Style::default().fg(theme.primary),
         )];
         if self.is_status_filter_active() {
@@ -2753,6 +3075,7 @@ impl Component for Home {
       Mode::Processing => Line::from(span("Cancel task: <esc>", theme.primary)),
       Mode::Error => Line::from(span("Close menu: <esc>", theme.primary)),
       Mode::UnitExplanation => Line::from(span("Close: <esc>", theme.primary)),
+      Mode::UserMenu => Line::from(span("Choose: <enter> | Close: <esc>", theme.primary)),
       Mode::SignalMenu => Line::from(span("Send signal: <enter> | Close menu: <esc>", theme.primary)),
       Mode::StatusFilter => Line::from(span("Toggle: <space> | All: a | None: n | Close: <esc>", theme.primary)),
       Mode::CommandPalette => {
@@ -2763,7 +3086,11 @@ impl Component for Home {
     f.render_widget(help_line, help_rect);
     f.render_widget(Line::from(version), version_rect);
 
-    let title = format!("Commands for {}", selected_unit_name);
+    let title = match self.mode {
+      Mode::SignalMenu => format!("Signals for {selected_unit_name}"),
+      Mode::UserMenu => "Show units run by".to_string(),
+      _ => format!("Commands for {selected_unit_name}"),
+    };
     let mut min_width = block_title(title.as_str()).width() as u16 + 2; // title plus corners
     let item_width = self.menu_items.items.iter().map(|item| item.name.chars().count() as u16 + 5).max().unwrap_or(0);
     min_width = min_width.max(item_width);
@@ -2941,12 +3268,7 @@ impl Component for Home {
       }
     }
 
-    if self.mode == Mode::ActionMenu || self.mode == Mode::SignalMenu {
-      let title = match self.mode {
-        Mode::ActionMenu => format!("Commands for {}", selected_unit_name),
-        Mode::SignalMenu => format!("Signals for {}", selected_unit_name),
-        _ => unreachable!(),
-      };
+    if matches!(self.mode, Mode::ActionMenu | Mode::SignalMenu | Mode::UserMenu) {
       let height = self.menu_items.items.len() as u16 + 2;
       let popup = f.area().centered(Constraint::Length(popup_width), Constraint::Length(height));
       self.menu_popup_rect = popup;
@@ -3013,6 +3335,100 @@ impl Component for Home {
 
     self.render_toast(f);
   }
+}
+
+/// Fetch a unit's runtime info and send it to the UI.
+fn refresh_runtime_info(tx: &UnboundedSender<Action>, unit: UnitId) {
+  match systemd::get_unit_runtime_info(&unit) {
+    Ok(info) => {
+      let _ = tx.send(Action::SetUnitRuntimeInfo { unit, info: Box::new(info) });
+      let _ = tx.send(Action::Render);
+    },
+    Err(e) => error!("Failed to refresh runtime info for {}: {e}", unit.name),
+  }
+}
+
+/// Details rows for when a timer next runs and last ran.
+fn trigger_rows(info: &UnitRuntimeInfo, is_remote: bool) -> Vec<(&'static str, Line<'static>)> {
+  [("Next trigger", &info.next_elapse), ("Last trigger", &info.last_trigger)]
+    .into_iter()
+    .filter_map(|(label, timestamp)| {
+      let (absolute, relative) = format_systemd_timestamp(timestamp.as_deref()?, is_remote)?;
+      let relative = relative.map(|r| format!(" ({r})")).unwrap_or_default();
+      Some((label, Line::from(format!("{absolute}{relative}"))))
+    })
+    .collect()
+}
+
+/// Menu items for a timer in the row of the unit it starts. Names it only if the unit has several,
+/// and gives only the first timer's items keys: the capitals of the same commands for the unit.
+fn timer_menu_items(timer: &UnitTimer, timer_count: usize, index: usize) -> Vec<MenuItem> {
+  let unit = &timer.unit;
+  let id = unit.id();
+  let item = |command: &str, action: Action, key: char| {
+    let name = if timer_count > 1 { format!("{command} {}", unit.name) } else { command.to_string() };
+    MenuItem::new(&name, action, (index == 0).then_some(KeyCode::Char(key)))
+  };
+
+  let enablement = unit.enablement_state.as_deref();
+  let masked_runtime = match enablement {
+    Some("masked") => Some(false),
+    Some("masked-runtime") => Some(true),
+    _ => None,
+  };
+  let mut items = Vec::new();
+  if unit.is_active() {
+    items.push(item("Stop timer", Action::StopService(id.clone()), 'T'));
+  } else if masked_runtime.is_none() {
+    items.push(item("Start timer", Action::StartService(id.clone()), 'S'));
+  }
+  if unit.is_failed() {
+    items.push(item("Reset failed timer", Action::ResetFailedUnit(id.clone()), 'F'));
+  }
+  match enablement {
+    Some("enabled") => {
+      items.push(item("Disable timer", Action::DisableService { unit: id.clone(), runtime: false }, 'D'));
+    },
+    Some("enabled-runtime") => {
+      items.push(item("Disable timer", Action::DisableService { unit: id.clone(), runtime: true }, 'D'));
+    },
+    Some("disabled") => items.push(item("Enable timer", Action::EnableService(id.clone()), 'N')),
+    _ => {},
+  }
+  if let Some(runtime) = masked_runtime {
+    items.push(item("Unmask timer", Action::UnmaskUnit { unit: id.clone(), runtime }, 'U'));
+  }
+  if let Some(Ok(_)) = &unit.file_path {
+    // Editing on a remote host isn't supported yet, but viewing is
+    if crate::ssh::remote_host().is_none() {
+      items.push(item("Edit timer (drop-in override)", Action::EditUnit { unit: id.clone(), full: false }, 'i'));
+      items.push(item("Edit full timer file", Action::EditUnit { unit: id.clone(), full: true }, 'I'));
+    }
+    items.push(item("View timer file", Action::ViewUnit(id), 'V'));
+  }
+  items
+}
+
+/// Shorten text to fit a width, ending it with `…` if any is cut.
+fn truncate_to_width(text: &str, width: u16) -> String {
+  if width == 0 {
+    return String::new();
+  }
+  if Line::from(text).width() <= width as usize {
+    return text.to_string();
+  }
+
+  let mut truncated = String::new();
+  let content_width = width.saturating_sub(1) as usize;
+  for ch in text.chars() {
+    truncated.push(ch);
+    if Line::from(truncated.as_str()).width() > content_width {
+      truncated.pop();
+      break;
+    }
+  }
+  truncated.push('…');
+  truncated
 }
 
 /// Greedy word-wrap to a given column width. Returns one string per visual line. Words longer than
@@ -3134,7 +3550,7 @@ mod tests {
     let mut timer = test_unit("backup.timer");
     timer.sub_state = "waiting".into();
     timer.enablement_state = Some("enabled".into());
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit: timer, match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(timer)]);
     home.filtered_units.state.select(Some(0));
     home.runtime_info = Some(UnitRuntimeInfo { triggered_unit: Some("backup.service".into()), ..Default::default() });
 
@@ -3151,7 +3567,7 @@ mod tests {
     timer.activation_state = "inactive".into();
     timer.sub_state = "dead".into();
     timer.enablement_state = Some("disabled".into());
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit: timer, match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(timer)]);
     home.filtered_units.state.select(Some(0));
 
     home.dispatch(Action::EnterMode(Mode::ActionMenu));
@@ -3166,7 +3582,7 @@ mod tests {
     let mut timer = test_unit("backup.timer");
     timer.enablement_state = Some("enabled-runtime".into());
     let timer_id = timer.id();
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit: timer, match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(timer)]);
     home.filtered_units.state.select(Some(0));
 
     home.dispatch(Action::EnterMode(Mode::ActionMenu));
@@ -3184,7 +3600,7 @@ mod tests {
     let mut template = test_unit("backup@.service");
     template.file_path = Some(Ok("/usr/lib/systemd/system/backup@.service".into()));
     template.enablement_state = Some("static".into());
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit: template, match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(template)]);
     home.filtered_units.state.select(Some(0));
 
     home.dispatch(Action::EnterMode(Mode::ActionMenu));
@@ -3201,7 +3617,7 @@ mod tests {
     let mut home = Home::new(Scope::All, &[], LogOrder::NewestFirst);
     let mut service = test_unit("example.service");
     service.enablement_state = Some("enabled".into());
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit: service.clone(), match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(service.clone())]);
     home.filtered_units.state.select(Some(0));
 
     home.runtime_info = Some(UnitRuntimeInfo { can_reload: Some(false), ..Default::default() });
@@ -3226,7 +3642,7 @@ mod tests {
     service.activation_state = "inactive".into();
     service.sub_state = "dead".into();
     service.enablement_state = Some("disabled".into());
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit: service, match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(service)]);
     home.filtered_units.state.select(Some(0));
 
     home.dispatch(Action::EnterMode(Mode::ActionMenu));
@@ -3289,7 +3705,7 @@ mod tests {
     for unit in &units {
       home.all_units.insert(unit.id(), unit.clone());
     }
-    home.filtered_units.items = units.into_iter().map(|unit| MatchedUnit { unit, match_indices: vec![] }).collect();
+    home.filtered_units.items = units.into_iter().map(MatchedUnit::new).collect();
     home.filtered_units.state.select(Some(6));
     *home.filtered_units.state.offset_mut() = 3;
 
@@ -3306,7 +3722,7 @@ mod tests {
     for unit in &units {
       home.all_units.insert(unit.id(), unit.clone());
     }
-    home.filtered_units.items = units.into_iter().map(|unit| MatchedUnit { unit, match_indices: vec![] }).collect();
+    home.filtered_units.items = units.into_iter().map(MatchedUnit::new).collect();
     home.filtered_units.state.select(Some(6));
     *home.filtered_units.state.offset_mut() = 3;
     home.all_units.shift_remove(&test_unit("unit-0.service").id());
@@ -3323,7 +3739,7 @@ mod tests {
     let mut home = Home::new(Scope::All, &[], LogOrder::NewestFirst);
     let unit = test_unit("cron.service");
     home.all_units.insert(unit.id(), unit.clone());
-    home.filtered_units.items = vec![MatchedUnit { unit, match_indices: vec![] }];
+    home.filtered_units.items = vec![MatchedUnit::new(unit)];
     home.filtered_units.state.select(Some(0));
     home.logs = vec![
       LogEntry { priority: Some(3), ..LogEntry::plain("an error") },
@@ -3359,7 +3775,7 @@ mod tests {
     let mut home = Home::new(Scope::All, &[], LogOrder::NewestFirst);
     let unit = test_unit("cron.service");
     home.all_units.insert(unit.id(), unit.clone());
-    home.filtered_units.items = vec![MatchedUnit { unit, match_indices: vec![] }];
+    home.filtered_units.items = vec![MatchedUnit::new(unit)];
     home.filtered_units.state.select(Some(0));
     let line = r#"{"MESSAGE":"before \u001b[92mgreen\u001b[0m after","PRIORITY":"3"}"#;
     home.logs = parse_json_log_line(line);
@@ -3488,7 +3904,7 @@ mod tests {
     let mut home = Home::new(Scope::All, &[], LogOrder::NewestFirst);
     let unit = test_unit("cron.service");
     let unit_id = unit.id();
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit, match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(unit)]);
     home.filtered_units.state.select(Some(0));
     home.mode = Mode::ServiceList;
     home.dispatch(Action::EnterMode(Mode::CommandPalette));
@@ -3513,7 +3929,7 @@ mod tests {
     let mut home = Home::new(Scope::All, &[], LogOrder::NewestFirst);
     let mut unit = test_unit("cron.service");
     unit.enablement_state = Some("enabled".into());
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit, match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(unit)]);
     home.filtered_units.state.select(Some(0));
     home.runtime_info = Some(UnitRuntimeInfo { can_reload: Some(true), ..Default::default() });
 
@@ -3571,6 +3987,200 @@ mod tests {
 
     assert_eq!(home.filtered_units.items.len(), 1);
     assert_eq!(home.filtered_units.items[0].unit.name, "backup.timer");
+  }
+
+  /// A system with units of three users: alice's (the current user), root's and ci's. Alice's
+  /// `report` and root's `cleanup` have timers.
+  fn owned_units(user: UserFilter, package_units: PackageUnits) -> Home {
+    let mut home =
+      Home::new(Scope::All, &[], LogOrder::NewestFirst).with_owner_filter("alice".into(), user, package_units);
+    let (journalctl_tx, _journalctl_rx) = std::sync::mpsc::channel();
+    home.journalctl_tx = Some(journalctl_tx);
+    let mut details = HashMap::new();
+    for (name, run_as, is_local, triggers) in [
+      ("report.service", "alice", true, None),
+      ("report-nightly.timer", "alice", true, Some("report.service")),
+      ("web.service", "alice", true, None),
+      ("ssh-agent.service", "alice", false, None),
+      ("cleanup.service", "root", false, None),
+      ("cleanup.timer", "root", false, Some("cleanup.service")),
+      ("orphan.timer", "root", true, Some("gone.service")),
+      ("runner.service", "ci", true, None),
+    ] {
+      let unit = test_unit(name);
+      let schedules = if triggers.is_some() { vec!["OnCalendar=*-*-* 08:00:00".into()] } else { vec![] };
+      details.insert(
+        unit.id(),
+        UnitDetails { run_as: run_as.into(), is_local, triggers: triggers.map(Into::into), schedules },
+      );
+      home.all_units.insert(unit.id(), unit);
+    }
+    home.dispatch(Action::SetUnitDetails(Ok(details)));
+    home
+  }
+
+  fn listed(home: &Home) -> Vec<String> {
+    home
+      .filtered_units
+      .items
+      .iter()
+      .map(|row| match row.schedule_summary() {
+        Some(schedule) => format!("{} ({schedule})", row.unit.name),
+        None => row.unit.name.clone(),
+      })
+      .collect()
+  }
+
+  fn only(user: &str) -> UserFilter {
+    UserFilter::Only(user.into())
+  }
+
+  fn control(key: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL)
+  }
+
+  #[test]
+  fn owner_filters_combine() {
+    use PackageUnits::{Hidden, Shown};
+    for (user, package_units, expected, hidden) in [
+      (only("alice"), Hidden, vec!["report.service (daily 08:00)", "web.service"], 5),
+      (only("alice"), Shown, vec!["report.service (daily 08:00)", "web.service", "ssh-agent.service"], 4),
+      (only("root"), Hidden, vec!["orphan.timer"], 7),
+      (only("root"), Shown, vec!["cleanup.service (daily 08:00)", "orphan.timer"], 5),
+      (
+        UserFilter::All,
+        Hidden,
+        vec!["report.service (daily 08:00)", "web.service", "orphan.timer", "runner.service"],
+        3,
+      ),
+    ] {
+      let home = owned_units(user.clone(), package_units);
+      assert_eq!(listed(&home), expected, "{user:?}, {package_units:?}");
+      assert_eq!(home.hidden_count, hidden, "{user:?}, {package_units:?}");
+    }
+  }
+
+  #[test]
+  fn nothing_is_listed_until_owners_are_known() {
+    let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+    home.unit_details = None;
+    home.refresh_filtered_units();
+    assert!(home.filtered_units.items.is_empty());
+    assert_eq!(home.units_title(), "Units for alice (loading…)");
+  }
+
+  #[test]
+  fn every_unit_is_listed_if_owners_cannot_be_read() {
+    let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+    home.unit_details = None;
+
+    let next = home.dispatch(Action::SetUnitDetails(Err("no systemctl".into())));
+
+    assert!(matches!(next, Some(Action::EnterError(_))));
+    assert_eq!(home.filtered_units.items.len(), 8);
+  }
+
+  #[test]
+  fn timers_keep_their_own_row_when_their_service_is_not_listed() {
+    let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+    home.filtered_statuses.remove(&UnitStatus::Service);
+    home.refresh_filtered_units();
+    assert_eq!(listed(&home), ["report-nightly.timer"]);
+  }
+
+  #[test]
+  fn schedules_say_when_the_timer_is_not_running() {
+    let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+    let timer = test_unit("report-nightly.timer").id();
+    for (state, expected) in [("inactive", "daily 08:00 (off)"), ("failed", "daily 08:00 (failed)")] {
+      home.all_units.get_mut(&timer).unwrap().activation_state = state.into();
+      home.refresh_filtered_units();
+      assert_eq!(home.filtered_units.items[0].schedule_summary().unwrap(), expected);
+    }
+  }
+
+  #[test]
+  fn searching_for_a_timer_finds_the_row_it_is_in() {
+    let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+    for query in ["nightly", "report-nightly.timer"] {
+      home.input = Input::default().with_value(query.to_string());
+      home.refresh_filtered_units();
+      assert_eq!(listed(&home), ["report.service (daily 08:00)"], "{query}");
+      assert!(home.filtered_units.items[0].match_indices.is_empty());
+    }
+  }
+
+  #[test]
+  fn service_menu_includes_its_timer() {
+    let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+    let timer = test_unit("report-nightly.timer").id();
+    home.all_units.get_mut(&timer).unwrap().enablement_state = Some("enabled".into());
+    home.refresh_filtered_units();
+
+    home.dispatch(Action::EnterMode(Mode::ActionMenu));
+
+    let items = home.menu_items.items.iter().map(|item| format!("{} {}", item.key_string(), item.name)).collect_vec();
+    assert_eq!(items, ["t Stop", "r Restart", "K Kill", "T Stop timer", "D Disable timer", "o Open logs in pager"]);
+    let actions = home.handle_key_events(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT));
+    assert!(matches!(&actions[..], [Action::StopService(unit)] if *unit == timer));
+  }
+
+  #[test]
+  fn user_menu_lists_users_with_units_and_applies_the_choice() {
+    let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+    home.mode = Mode::Search;
+
+    home.dispatch(Action::EnterMode(Mode::UserMenu));
+
+    let names = home.menu_items.items.iter().map(|item| item.name.as_str()).collect_vec();
+    assert_eq!(names, ["all users (4)", "alice (2)", "ci (1)", "root (1)"]);
+    assert_eq!(home.menu_items.state.selected(), Some(1));
+
+    home.handle_key_events(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let actions = home.handle_key_events(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    for action in actions {
+      let next = home.dispatch(action);
+      assert!(matches!(next, Some(Action::EnterMode(Mode::Search))));
+    }
+    assert_eq!(listed(&home), ["runner.service"]);
+  }
+
+  #[test]
+  fn package_units_can_be_toggled() {
+    let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+    for expected in [3, 2] {
+      home.dispatch(Action::TogglePackageUnits);
+      assert_eq!(home.filtered_units.items.len(), expected);
+    }
+  }
+
+  #[test]
+  fn control_j_and_k_move_through_units_without_leaving_search() {
+    let mut home = owned_units(UserFilter::All, PackageUnits::Hidden);
+    let (journalctl_tx, _journalctl_rx) = std::sync::mpsc::channel();
+    home.journalctl_tx = Some(journalctl_tx);
+    for mode in [Mode::Search, Mode::ServiceList] {
+      home.mode = mode;
+      home.select(Some(0), true);
+      home.handle_key_events(control('j'));
+      home.handle_key_events(control('j'));
+      assert_eq!(home.filtered_units.state.selected(), Some(2));
+      home.handle_key_events(control('k'));
+      assert_eq!(home.filtered_units.state.selected(), Some(1));
+      assert_eq!(home.mode, mode);
+      assert_eq!(home.input.value(), "");
+    }
+  }
+
+  #[test]
+  fn control_o_opens_logs_from_search_once_loaded() {
+    let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+    home.mode = Mode::Search;
+    assert!(matches!(&home.handle_key_events(control('o'))[..], [Action::Render]));
+
+    home.logs = vec![LogEntry::plain("started")];
+    let actions = home.handle_key_events(control('o'));
+    assert!(matches!(&actions[..], [Action::OpenLogsInPager { logs }] if logs == &["started"]));
   }
 
   #[test]
@@ -3700,7 +4310,7 @@ mod tests {
     let mut timer = test_unit("backup.timer");
     timer.enablement_state = Some("enabled".into());
     let timer_id = timer.id();
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit: timer, match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(timer)]);
     home.filtered_units.state.select(Some(0));
     home.dispatch(Action::EnterMode(Mode::ActionMenu));
     assert!(!home.menu_items.items.iter().any(|item| item.name.contains("backup.service")));
@@ -3723,7 +4333,7 @@ mod tests {
 
     let mut home = Home::new(Scope::All, &[], LogOrder::NewestFirst);
     let timer = test_unit("backup.timer");
-    home.filtered_units = StatefulList::with_items(vec![MatchedUnit { unit: timer, match_indices: vec![] }]);
+    home.filtered_units = StatefulList::with_items(vec![MatchedUnit::new(timer)]);
     home.filtered_units.state.select(Some(0));
     let next = chrono::Local::now() + chrono::Duration::hours(2);
     let expected_absolute = next.format("%Y-%m-%d %H:%M").to_string();
@@ -3867,6 +4477,25 @@ mod tests {
     fn timer_details_80x24() {
       let mut home = timer_fixture();
       let terminal = render(&mut home, 80, 24);
+      insta::assert_snapshot!(terminal.backend());
+    }
+
+    #[test]
+    fn unit_with_timer() {
+      for (name, width, height) in [("unit_with_timer_120x20", 120, 20), ("unit_with_timer_60x20", 60, 20)] {
+        let mut home = owned_units(only("alice"), PackageUnits::Shown);
+        home.mode = Mode::ServiceList;
+        let terminal = render(&mut home, width, height);
+        insta::assert_snapshot!(name, terminal.backend());
+      }
+    }
+
+    #[test]
+    fn user_menu_open() {
+      let mut home = owned_units(only("alice"), PackageUnits::Hidden);
+      home.mode = Mode::ServiceList;
+      home.dispatch(Action::EnterMode(Mode::UserMenu));
+      let terminal = render(&mut home, 120, 20);
       insta::assert_snapshot!(terminal.backend());
     }
 

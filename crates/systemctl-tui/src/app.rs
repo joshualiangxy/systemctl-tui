@@ -10,7 +10,7 @@ use tracing::debug;
 use crate::{
   action::Action,
   components::{
-    home::{Home, LogOrder, Mode, UnitStatus},
+    home::{Home, Mode},
     Component,
   },
   event::EventHandler,
@@ -26,15 +26,9 @@ pub struct App {
 }
 
 impl App {
-  pub fn new(
-    scope: Scope,
-    limit_units: Vec<String>,
-    log_order: LogOrder,
-    status_filter: &[UnitStatus],
-  ) -> Result<Self> {
-    let home = Home::new(scope, &limit_units, log_order).with_status_filter(status_filter);
-    let home = Arc::new(Mutex::new(home));
-    Ok(Self { scope, home, limit_units, should_quit: false })
+  pub fn new(home: Home) -> Self {
+    let (scope, limit_units) = (home.scope, home.limit_units.clone());
+    Self { scope, home: Arc::new(Mutex::new(home)), limit_units, should_quit: false }
   }
 
   pub async fn run(&mut self) -> Result<()> {
@@ -263,6 +257,7 @@ async fn run_in_terminal(
 
 /// Drop out of the TUI, show `contents` in the user's pager via a temp file named `file_name`,
 /// then restore the TUI. Replaces `event` with a fresh handler (the old one is stopped).
+/// Focus goes back to the search bar if it was there, and to the unit list otherwise.
 async fn show_in_pager(
   home: Arc<Mutex<Home>>,
   terminal: &TerminalHandler,
@@ -271,6 +266,10 @@ async fn show_in_pager(
   file_name: &str,
   contents: &str,
 ) -> Result<()> {
+  let return_mode = match home.lock().await.mode {
+    Mode::Search => Mode::Search,
+    _ => Mode::ServiceList,
+  };
   event.stop();
   let mut tui = terminal.tui.lock().await;
   tui.exit()?;
@@ -288,7 +287,7 @@ async fn show_in_pager(
         tui.enter()?;
         tui.clear()?;
         *event = EventHandler::new(home, action_tx.clone());
-        action_tx.send(Action::EnterMode(Mode::ServiceList))?;
+        action_tx.send(Action::EnterMode(return_mode))?;
       },
       Err(e) => {
         tui.enter()?;

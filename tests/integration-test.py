@@ -83,7 +83,11 @@ def start_app(binary: str, host: str | None, extra_args: list[str] | None = None
     stop_app()
     active_host = host
     host_args = ["--host", host] if host else []
-    args = [binary, *host_args, *(extra_args or [])]
+    extra_args = extra_args or []
+    # The units the tests look at came with packages and mostly run as root, which the default view
+    # leaves out. Tests of that view choose a user themselves.
+    owner_args = [] if "--user" in extra_args else ["--user", "all", "--packages"]
+    args = [binary, *host_args, *owner_args, *extra_args]
     cmd = " ".join(f"'{a}'" for a in args)
     # tmux's server may have started before a shim was prepended to PATH (e.g. by
     # remote-matrix.py); wrap with `env` so the pane picks up the current PATH.
@@ -238,6 +242,58 @@ def test_timer_browsing(binary: str, host: str | None) -> None:
     send_keys("Escape")
 
 
+def test_owners_and_folded_timers(binary: str, host: str | None) -> None:
+    """Filter by user and origin, and list a service and its timer as one row."""
+    print("owners and folded timers:")
+    unit = "systemd-tmpfiles-clean"
+    start_app(
+        binary, host, ["--scope", "global", "--user", "root", "--limit-units", f"{unit}.service", f"{unit}.timer"]
+    )
+    check("package units start hidden", wait_for(lambda: "Units for root (2 hidden)" in capture()), capture())
+
+    send_keys("F4")
+    check("F4 shows package units", wait_for(lambda: f"│{unit}" in capture()), capture())
+    row = next((l for l in capture().splitlines() if l.startswith(f"│{unit}")), "")
+    check("service row shows its schedule", "every 1d" in row, row)
+    check("timer has no row of its own", "[T]" not in capture(), capture())
+    check("details show the timer", wait_for(lambda: f"Timer: {unit}.timer" in capture()), capture())
+    check("details show its next trigger", wait_for(lambda: "Next trigger:" in capture()), capture())
+
+    # Focus is still in the search bar here
+    check("logs loaded", wait_for(lambda: "systemd[" in capture() or "No " in capture()), capture())
+    send_keys("C-o")
+    check("ctrl+o opens the logs in a pager", wait_for(lambda: "Units for root" not in capture()), capture())
+    send_keys("q")
+    check("closing the pager returns to the TUI", wait_for(lambda: "Units for root" in capture()), capture())
+    type_text("tmpfiles")
+    check("typing still goes to the search bar", wait_for(lambda: "│tmpfiles" in capture()), capture())
+
+    send_keys("Enter")
+    check("service menu opens", wait_for(lambda: f"Commands for {unit}.service" in capture()), capture())
+    check("service menu has its timer's commands", "View timer file" in capture(), capture())
+    send_keys("Escape")
+
+    send_keys("u")
+    check("u opens the user menu", wait_for(lambda: "Show units run by" in capture()), capture())
+    send_keys("Escape")
+
+
+def test_search_navigation(binary: str, host: str | None) -> None:
+    """Ctrl+J and Ctrl+K move through the units while the search bar has focus."""
+    print("search navigation:")
+    start_app(
+        binary, host, ["--scope", "global", "--limit-units", "systemd-journald.service", "systemd-tmpfiles-clean.timer"]
+    )
+    title = lambda name: lambda: f"Logs — {name}" in capture()
+    check("first unit is selected", wait_for(title("systemd-journald.service")), capture())
+    send_keys("C-j")
+    check("ctrl+j selects the next unit", wait_for(title("systemd-tmpfiles-clean.timer")), capture())
+    send_keys("C-k")
+    check("ctrl+k selects the previous unit", wait_for(title("systemd-journald.service")), capture())
+    type_text("journald")
+    check("typing still goes to the search bar", wait_for(lambda: "│journald" in capture()), capture())
+
+
 def test_mouse(binary: str, host: str | None) -> None:
     """Mouse handling is client-side (crossterm SGR parsing + ratatui rect hit-testing), so this
     runs identically in local and remote mode - unlike most of the remote suite it isn't testing
@@ -346,13 +402,13 @@ def test_mouse(binary: str, host: str | None) -> None:
         check("logs pane present for drag test", False, capture())
         return
     drag_row = logs_title_row + 2  # tmux mouse coordinates are 1-based; use the first log-content row
-    send_mouse("press", 40, drag_row)
+    send_mouse("press", 60, drag_row)
     time.sleep(0.1)
-    send_mouse("drag", 44, drag_row)
+    send_mouse("drag", 64, drag_row)
     time.sleep(0.1)
-    send_mouse("drag", 48, drag_row)
+    send_mouse("drag", 68, drag_row)
     time.sleep(0.1)
-    send_mouse("release", 48, drag_row)
+    send_mouse("release", 68, drag_row)
     check("drag selection copies log text", wait_for(lambda: re.search(r"Copied \d+ chars", capture()) is not None), capture())
     time.sleep(2.1)
 
@@ -796,6 +852,8 @@ def main() -> int:
         run_test(test_startup_and_browse, args.binary, args.host)
         run_test(test_logs, args.binary, args.host)
         run_test(test_timer_browsing, args.binary, args.host)
+        run_test(test_owners_and_folded_timers, args.binary, args.host)
+        run_test(test_search_navigation, args.binary, args.host)
         run_test(test_mouse, args.binary, args.host)
         if not args.remote_suite:
             run_test(test_no_dropped_keystrokes, args.binary, args.host)

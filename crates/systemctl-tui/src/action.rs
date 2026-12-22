@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use crate::{
-  components::home::Mode,
+  components::home::{Mode, UserFilter},
   journal::LogEntry,
   systemd::{ServiceList, UnitFile, UnitId, UnitRuntimeInfo},
+  unit_details::UnitDetails,
 };
 
 #[derive(Debug, Clone)]
@@ -16,6 +19,11 @@ pub enum Action {
   RefreshUnitFiles,
   RefreshUnitRuntimeInfo(UnitId),
   RefreshStatusFilterMenu,
+  // Look up every unit's user, origin and timer schedules
+  RefreshUnitDetails,
+  SetUnitDetails(Result<HashMap<UnitId, UnitDetails>, String>),
+  SetUserFilter(UserFilter),
+  TogglePackageUnits,
   SetServices(ServiceList),
   SetUnitFiles(Vec<UnitFile>),
   EnterMode(Mode),
