@@ -2,9 +2,6 @@
 source: crates/systemctl-tui/src/components/home.rs
 expression: terminal.backend()
 ---
-"╭─Search (ctrl Press ? or F1 for help ─╮"
-"│                                      │"
-"╰──────────────────────────────────────╯"
 "╭─Units (1 hidden)───────────╮╭─Details╮"
 "│cron                        ││Descript│"
 "│docker                      ││Active: │"
@@ -15,5 +12,8 @@ expression: terminal.backend()
 "│                            ││        │"
 "│                            ││        │"
 "│                            ││        │"
+"│                            ││        │"
+"│                            ││        │"
+"│                            ││        │"
 "╰────────────────────────────╯╰────────╯"
-"Navigate: ctrl+j/k | Logs: ctrl+o v0.9.2"
+"Search: / | Commands: e Help: ? | v0.9.2"

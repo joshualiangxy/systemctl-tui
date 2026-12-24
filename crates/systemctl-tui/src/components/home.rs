@@ -43,8 +43,9 @@ use crate::{
 #[derive(Debug, Default, Copy, Clone, PartialEq)]
 pub enum Mode {
   #[default]
-  Search,
   ServiceList,
+  /// Typing a search in the bottom line
+  Search,
   Help,
   ActionMenu,
   Processing,
@@ -394,8 +395,6 @@ pub struct Home {
   /// Copyable fields in the details pane (rect on screen -> full text to copy), as of the most
   /// recent render.
   pub copyable_fields: Vec<(Rect, String)>,
-  /// Area of the search input panel, as of the most recent render.
-  pub search_panel: Rect,
   /// A transient toast message and when it was shown.
   pub toast: Option<(String, std::time::Instant)>,
   /// Screen rects of each filter item line in the status filter popup, paired with the filter
@@ -724,16 +723,16 @@ impl Home {
     }
 
     commands.extend([
-      CommandItem::new("Search units", "Units", "Ctrl+F or /", vec![Action::EnterMode(Mode::Search)]),
+      CommandItem::new("Search units", "Units", "/", vec![Action::EnterMode(Mode::Search)]),
       CommandItem::new("Filter units", "Units", "F2", vec![Action::EnterMode(Mode::StatusFilter)]),
-      CommandItem::new("Choose whose units to show", "Units", "F3", vec![Action::EnterMode(Mode::UserMenu)]),
+      CommandItem::new("Choose whose units to show", "Units", "u", vec![Action::EnterMode(Mode::UserMenu)]),
       CommandItem::new(
         match self.package_units {
           PackageUnits::Shown => "Hide package units",
           PackageUnits::Hidden => "Show package units",
         },
         "Units",
-        "F4",
+        "p",
         vec![Action::TogglePackageUnits],
       ),
       CommandItem::new("Refresh units", "Units", "", vec![Action::RefreshServices, Action::RefreshUnitFiles]),
@@ -1069,6 +1068,13 @@ impl Home {
         })
       })
       .collect()
+  }
+
+  fn clear_search(&mut self) {
+    if !self.input.value().is_empty() {
+      self.input.reset();
+      self.refresh_filtered_units();
+    }
   }
 
   /// Open the selected unit's logs in the pager, once there are any to show.
@@ -1487,14 +1493,6 @@ impl Component for Home {
     if self.mode == Mode::CommandPalette {
       return match key.code {
         KeyCode::Esc => vec![Action::EnterMode(self.command_palette_return_mode)],
-        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-          self.command_items.next();
-          vec![Action::Render]
-        },
-        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-          self.command_items.previous();
-          vec![Action::Render]
-        },
         KeyCode::Down | KeyCode::Tab => {
           self.command_items.next();
           vec![Action::Render]
@@ -1520,29 +1518,12 @@ impl Component for Home {
       match key.code {
         KeyCode::Char('c') => return vec![Action::Quit],
         KeyCode::Char('q') => return vec![Action::Quit],
-        KeyCode::Char('f') => return vec![Action::EnterMode(Mode::Search)],
         KeyCode::Char('l') => return vec![Action::ToggleShowLogger],
         KeyCode::Char('r') => return vec![Action::ToggleLogOrder, Action::Render],
         // vim-style half-page scrolling
         KeyCode::Char('d') => return vec![Action::ScrollDown(10), Action::Render],
         KeyCode::Char('u') => return vec![Action::ScrollUp(10), Action::Render],
         _ => (),
-      }
-
-      // These act on the list without leaving the search bar
-      if matches!(self.mode, Mode::Search | Mode::ServiceList) {
-        match key.code {
-          KeyCode::Char('j') => {
-            self.next();
-            return vec![Action::Render];
-          },
-          KeyCode::Char('k') => {
-            self.previous();
-            return vec![Action::Render];
-          },
-          KeyCode::Char('o') => return self.open_logs(),
-          _ => (),
-        }
       }
     }
 
@@ -1554,14 +1535,6 @@ impl Component for Home {
       return vec![Action::EnterMode(Mode::StatusFilter)];
     }
 
-    if matches!(self.mode, Mode::Search | Mode::ServiceList) {
-      match key.code {
-        KeyCode::F(3) => return vec![Action::EnterMode(Mode::UserMenu)],
-        KeyCode::F(4) => return vec![Action::TogglePackageUnits],
-        _ => (),
-      }
-    }
-
     match key.code {
       KeyCode::PageDown => return vec![Action::ScrollDown(2), Action::Render],
       KeyCode::PageUp => return vec![Action::ScrollUp(2), Action::Render],
@@ -1571,59 +1544,56 @@ impl Component for Home {
     }
 
     match self.mode {
-      Mode::ServiceList => {
-        match key.code {
-          KeyCode::Esc if self.logs_selection.is_some() => {
-            self.clear_logs_selection();
-            vec![Action::Render]
-          },
-          KeyCode::Char('q') => vec![Action::Quit],
-          KeyCode::Up | KeyCode::Char('k') => {
-            // if we're filtering the list, and we're at the top, and there's text in the search box, go to search mode
-            if self.filtered_units.state.selected() == Some(0) {
-              return vec![Action::EnterMode(Mode::Search)];
+      Mode::ServiceList => match key.code {
+        KeyCode::Esc if self.logs_selection.is_some() => {
+          self.clear_logs_selection();
+          vec![Action::Render]
+        },
+        KeyCode::Esc => {
+          self.clear_search();
+          vec![Action::Render]
+        },
+        KeyCode::Char('q') => vec![Action::Quit],
+        KeyCode::Up | KeyCode::Char('k') => {
+          self.previous();
+          vec![Action::Render]
+        },
+        KeyCode::Down | KeyCode::Char('j') => {
+          self.next();
+          vec![Action::Render]
+        },
+        KeyCode::Char('/') => vec![Action::EnterMode(Mode::Search)],
+        KeyCode::Char(c @ ('e' | 'E' | 'v')) => {
+          if let Some(selected) = self.filtered_units.selected() {
+            if let Some(Ok(_)) = &selected.unit.file_path {
+              let unit = selected.unit.id();
+              return vec![match c {
+                'e' => Action::EditUnit { unit, full: false },
+                'E' => Action::EditUnit { unit, full: true },
+                _ => Action::ViewUnit(unit),
+              }];
             }
-
-            self.previous();
-            vec![Action::Render]
-          },
-          KeyCode::Down | KeyCode::Char('j') => {
-            self.next();
-            vec![Action::Render]
-          },
-          KeyCode::Char('/') => vec![Action::EnterMode(Mode::Search)],
-          KeyCode::Char(c @ ('e' | 'E' | 'v')) => {
-            if let Some(selected) = self.filtered_units.selected() {
-              if let Some(Ok(_)) = &selected.unit.file_path {
-                let unit = selected.unit.id();
-                return vec![match c {
-                  'e' => Action::EditUnit { unit, full: false },
-                  'E' => Action::EditUnit { unit, full: true },
-                  _ => Action::ViewUnit(unit),
-                }];
-              }
-            }
-            vec![]
-          },
-          KeyCode::Char('o') => self.open_logs(),
-          KeyCode::Char('u') => vec![Action::EnterMode(Mode::UserMenu)],
-          KeyCode::Char('p') => vec![Action::TogglePackageUnits],
-          KeyCode::Char('r') => {
-            vec![Action::ToggleLogOrder, Action::Render]
-          },
-          KeyCode::Char('G') => {
-            let last = self.filtered_units.items.len().saturating_sub(1);
-            self.select(Some(last), true);
-            vec![Action::Render]
-          },
-          KeyCode::Char('g') => {
-            self.select(Some(0), true);
-            vec![Action::Render]
-          },
-          KeyCode::Char('f') => vec![Action::EnterMode(Mode::StatusFilter)],
-          KeyCode::Enter | KeyCode::Char(' ') => vec![Action::EnterMode(Mode::ActionMenu)],
-          _ => vec![],
-        }
+          }
+          vec![]
+        },
+        KeyCode::Char('o') => self.open_logs(),
+        KeyCode::Char('u') => vec![Action::EnterMode(Mode::UserMenu)],
+        KeyCode::Char('p') => vec![Action::TogglePackageUnits],
+        KeyCode::Char('r') => {
+          vec![Action::ToggleLogOrder, Action::Render]
+        },
+        KeyCode::Char('G') => {
+          let last = self.filtered_units.items.len().saturating_sub(1);
+          self.select(Some(last), true);
+          vec![Action::Render]
+        },
+        KeyCode::Char('g') => {
+          self.select(Some(0), true);
+          vec![Action::Render]
+        },
+        KeyCode::Char('f') => vec![Action::EnterMode(Mode::StatusFilter)],
+        KeyCode::Enter | KeyCode::Char(' ') => vec![Action::EnterMode(Mode::ActionMenu)],
+        _ => vec![],
       },
       Mode::Help => match key.code {
         KeyCode::Esc | KeyCode::Enter => vec![Action::ToggleHelp],
@@ -1638,8 +1608,11 @@ impl Component for Home {
         _ => vec![],
       },
       Mode::Search => match key.code {
-        KeyCode::Esc => vec![Action::EnterMode(Mode::ServiceList)],
-        KeyCode::Enter => vec![Action::EnterMode(Mode::ActionMenu)],
+        KeyCode::Esc => {
+          self.clear_search();
+          vec![Action::EnterMode(Mode::ServiceList)]
+        },
+        KeyCode::Enter => vec![Action::EnterMode(Mode::ServiceList)],
         KeyCode::Down | KeyCode::Tab => {
           self.next();
           vec![Action::EnterMode(Mode::ServiceList)]
@@ -1974,9 +1947,6 @@ impl Component for Home {
             return vec![Action::EnterMode(Mode::UnitExplanation)];
           }
         }
-        if self.search_panel.contains(pos) && self.mode == Mode::ServiceList {
-          return vec![Action::EnterMode(Mode::Search)];
-        }
         if self.services_panel.contains(pos) && matches!(self.mode, Mode::ServiceList | Mode::Search) {
           let inner = self.services_panel.inner(Margin::new(1, 1));
           if inner.contains(pos) {
@@ -2105,7 +2075,7 @@ impl Component for Home {
           self.previous_mode = Some(self.mode);
           self.mode = Mode::Help;
         } else {
-          self.mode = self.previous_mode.unwrap_or(Mode::Search);
+          self.mode = self.previous_mode.unwrap_or_default();
         }
         return Some(Action::Render);
       },
@@ -2356,14 +2326,9 @@ impl Component for Home {
       rect
     };
 
-    let rects =
-      Layout::new(Direction::Vertical, [Constraint::Min(3), Constraint::Percentage(100), Constraint::Length(1)])
-        .split(rect);
-    let search_panel = rects[0];
-    let main_panel = rects[1];
-    let help_line_rect = rects[2];
-
-    self.search_panel = search_panel;
+    let rects = Layout::new(Direction::Vertical, [Constraint::Fill(1), Constraint::Length(1)]).split(rect);
+    let main_panel = rects[0];
+    let help_line_rect = rects[1];
 
     // Helper for colouring based on the same logic as sysz
     // https://github.com/joehillen/sysz/blob/8da8e0dcbfde8d68fbdb22382671e395bd370d69/sysz#L69C1-L72C24
@@ -2891,48 +2856,6 @@ impl Component for Home {
       self.selected_log_text = selected_rows.join("\n");
     }
 
-    let width = search_panel.width.max(3) - 3; // keep 2 for borders and 1 for cursor
-    let scroll = self.input.visual_scroll(width as usize);
-    let input = Paragraph::new(self.input.value())
-      .style(match self.mode {
-        Mode::Search => Style::default().fg(theme.accent),
-        _ => Style::default(),
-      })
-      .scroll((0, scroll as u16))
-      .block(Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).title(block_title(Line::from(
-        vec![
-          Span::raw("Search "),
-          Span::styled("(", Style::default().fg(theme.muted_alt)),
-          Span::styled("ctrl+f", Style::default().add_modifier(Modifier::BOLD).fg(theme.kbd)),
-          Span::styled(" or ", Style::default().fg(theme.muted_alt)),
-          Span::styled("/", Style::default().add_modifier(Modifier::BOLD).fg(theme.kbd)),
-          Span::styled(")", Style::default().fg(theme.muted_alt)),
-        ],
-      ))));
-    f.render_widget(input, search_panel);
-    // Only draw the help hint when it fits inside the search panel.
-    let help_width = 24;
-    if search_panel.width >= help_width + 2 && search_panel.height > 0 {
-      let help_area = Rect::new(search_panel.right() - help_width - 2, search_panel.y, help_width, 1);
-      f.render_widget(Clear, help_area);
-      let help_text = Paragraph::new(Line::from(vec![
-        Span::raw(" Press "),
-        Span::styled("?", Style::default().add_modifier(Modifier::BOLD).fg(theme.kbd)),
-        Span::raw(" or "),
-        Span::styled("F1", Style::default().add_modifier(Modifier::BOLD).fg(theme.kbd)),
-        Span::raw(" for help "),
-      ]))
-      .style(Style::default().fg(theme.muted_alt));
-      f.render_widget(help_text, help_area);
-    }
-
-    if self.mode == Mode::Search && search_panel.width > 2 && search_panel.height > 2 {
-      f.set_cursor_position((
-        (search_panel.x + 1 + self.input.cursor() as u16).min(search_panel.x + search_panel.width - 2),
-        search_panel.y + 1,
-      ));
-    }
-
     if self.mode == Mode::Help {
       let popup = f.area().centered(Constraint::Length(50), Constraint::Length(24));
 
@@ -2943,13 +2866,13 @@ impl Component for Home {
         Line::from(vec![primary("ctrl+P"), Span::raw(" opens all commands")]),
         Line::from(vec![primary("ctrl+L"), Span::raw(" toggles the logger pane")]),
         Line::from(vec![primary("ctrl+R"), Span::raw(" reverses the log order")]),
-        Line::from(vec![primary("ctrl+O"), Span::raw(" opens the logs in a pager")]),
+        Line::from(vec![primary("o"), Span::raw(" opens the logs in a pager")]),
         Line::from(vec![primary("PageUp"), Span::raw(" / "), primary("PageDown"), Span::raw(" scroll the logs")]),
         Line::from(vec![primary("Home"), Span::raw(" / "), primary("End"), Span::raw(" scroll to top/bottom")]),
         Line::from(vec![primary("Enter"), Span::raw(" or "), primary("Space"), Span::raw(" open unit commands")]),
         Line::from(vec![primary("f"), Span::raw(" / "), primary("F2"), Span::raw(" filter units")]),
-        Line::from(vec![primary("u"), Span::raw(" / "), primary("F3"), Span::raw(" choose whose units to show")]),
-        Line::from(vec![primary("p"), Span::raw(" / "), primary("F4"), Span::raw(" show/hide package units")]),
+        Line::from(vec![primary("u"), Span::raw(" choose whose units to show")]),
+        Line::from(vec![primary("p"), Span::raw(" show/hide package units")]),
         Line::from(vec![primary("e"), Span::raw(" / "), primary("E"), Span::raw(" edit unit (drop-in / full file)")]),
         Line::from(vec![primary("v"), Span::raw(" view unit file and drop-ins")]),
         Line::from(vec![primary("?"), Span::raw(" / "), primary("F1"), Span::raw(" open this help pane")]),
@@ -2958,10 +2881,12 @@ impl Component for Home {
         Line::from(Span::styled("Vim Style Shortcuts", Style::default().add_modifier(Modifier::UNDERLINED))),
         Line::from(vec![primary("j"), Span::raw(" / "), primary("k"), Span::raw(" navigate down/up")]),
         Line::from(vec![
-          primary("ctrl+J"),
-          Span::raw(" / "),
-          primary("ctrl+K"),
-          Span::raw(" the same, even in search"),
+          primary("/"),
+          Span::raw(" search: "),
+          primary("Enter"),
+          Span::raw(" keeps it, "),
+          primary("Esc"),
+          Span::raw(" clears it"),
         ]),
         Line::from(vec![primary("g"), Span::raw(" / "), primary("G"), Span::raw(" jump to first/last unit")]),
         Line::from(vec![primary("ctrl+U"), Span::raw(" / "), primary("ctrl+D"), Span::raw(" scroll the logs")]),
@@ -3042,7 +2967,7 @@ impl Component for Home {
 
     // Help line at the bottom
 
-    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let version = format!(" Help: ? | v{}", env!("CARGO_PKG_VERSION"));
 
     let help_line_rects =
       Layout::new(Direction::Horizontal, [Constraint::Fill(1), Constraint::Length(version.len() as u16)])
@@ -3052,22 +2977,27 @@ impl Component for Home {
 
     let help_line = match self.mode {
       Mode::Search => {
-        Line::from(span(
-          "Navigate: ctrl+j/k | Logs: ctrl+o | Unit commands: enter | All commands: ctrl+p | Filter: F2 | User: F3 | Packages: F4",
-          theme.primary,
-        ))
+        Line::from(vec![Span::styled("/", Style::default().fg(theme.accent)), Span::raw(self.input.value())])
       },
       Mode::ServiceList => {
         // Editing isn't supported in remote mode yet
         let edit_help = if crate::ssh::remote_host().is_some() { "View: v" } else { "Edit: e/E | View: v" };
-        let mut spans = vec![Span::styled(
-          format!("Unit commands: enter | All commands: ctrl+p | Logs: o | {edit_help} | User: u | Packages: p | Filter: f"),
-          Style::default().fg(theme.primary),
-        )];
+        let mut spans = vec![];
+        // The search stays on the line it was typed in for as long as it applies
+        if self.input.value().is_empty() {
+          spans.push(span("Search: /", theme.primary));
+        } else {
+          spans.push(Span::styled(format!("/{}", self.input.value()), Style::default().fg(theme.accent)));
+          spans.push(span(" (clear: esc)", theme.primary));
+        }
+        spans.push(span(" | Commands: enter | Logs: o | User: u | Packages: p | Filter: f", theme.primary));
         if self.is_status_filter_active() {
           spans.push(Span::styled(" ●", Style::default().fg(theme.accent)));
         }
-        spans.push(span(" | Quit: q", theme.primary));
+        spans.push(Span::styled(
+          format!(" | {edit_help} | All commands: ctrl+p | Quit: q"),
+          Style::default().fg(theme.primary),
+        ));
         Line::from(spans)
       },
       Mode::Help => Line::from(span("Close menu: <esc>", theme.primary)),
@@ -3083,7 +3013,17 @@ impl Component for Home {
       },
     };
 
-    f.render_widget(help_line, help_rect);
+    if self.mode == Mode::Search {
+      // Keep the cursor in view when the search is longer than the line
+      let cursor = self.input.visual_cursor() as u16 + 1;
+      let scroll = cursor.saturating_sub(help_rect.width.saturating_sub(1));
+      f.render_widget(Paragraph::new(help_line).scroll((0, scroll)), help_rect);
+      if !help_rect.is_empty() {
+        f.set_cursor_position((help_rect.x + cursor - scroll, help_rect.y));
+      }
+    } else {
+      f.render_widget(help_line, help_rect);
+    }
     f.render_widget(Line::from(version), version_rect);
 
     let title = match self.mode {
@@ -4035,10 +3975,6 @@ mod tests {
     UserFilter::Only(user.into())
   }
 
-  fn control(key: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL)
-  }
-
   #[test]
   fn owner_filters_combine() {
     use PackageUnits::{Hidden, Shown};
@@ -4154,33 +4090,56 @@ mod tests {
     }
   }
 
-  #[test]
-  fn control_j_and_k_move_through_units_without_leaving_search() {
-    let mut home = owned_units(UserFilter::All, PackageUnits::Hidden);
-    let (journalctl_tx, _journalctl_rx) = std::sync::mpsc::channel();
-    home.journalctl_tx = Some(journalctl_tx);
-    for mode in [Mode::Search, Mode::ServiceList] {
-      home.mode = mode;
-      home.select(Some(0), true);
-      home.handle_key_events(control('j'));
-      home.handle_key_events(control('j'));
-      assert_eq!(home.filtered_units.state.selected(), Some(2));
-      home.handle_key_events(control('k'));
-      assert_eq!(home.filtered_units.state.selected(), Some(1));
-      assert_eq!(home.mode, mode);
-      assert_eq!(home.input.value(), "");
+  fn press(home: &mut Home, key: KeyCode) {
+    for action in home.handle_key_events(KeyEvent::new(key, KeyModifiers::NONE)) {
+      let mut next = Some(action);
+      while let Some(action) = next {
+        next = home.dispatch(action);
+      }
     }
   }
 
   #[test]
-  fn control_o_opens_logs_from_search_once_loaded() {
+  fn searching_starts_with_a_slash_and_escape_clears_it() {
+    let mut home = owned_units(UserFilter::All, PackageUnits::Hidden);
+    assert_eq!(home.mode, Mode::ServiceList);
+
+    for key in "/web".chars() {
+      press(&mut home, KeyCode::Char(key));
+    }
+    assert_eq!((home.mode, home.input.value()), (Mode::Search, "web"));
+
+    // Enter goes back to the list with the search still applied
+    press(&mut home, KeyCode::Enter);
+    assert_eq!((home.mode, listed(&home)), (Mode::ServiceList, vec!["web.service".to_string()]));
+
+    press(&mut home, KeyCode::Esc);
+    assert_eq!((home.mode, home.input.value(), home.filtered_units.items.len()), (Mode::ServiceList, "", 4));
+
+    press(&mut home, KeyCode::Char('/'));
+    press(&mut home, KeyCode::Char('w'));
+    press(&mut home, KeyCode::Esc);
+    assert_eq!((home.mode, home.input.value(), home.filtered_units.items.len()), (Mode::ServiceList, "", 4));
+  }
+
+  #[test]
+  fn j_and_k_wrap_around_without_starting_a_search() {
+    let mut home = owned_units(UserFilter::All, PackageUnits::Hidden);
+    home.select(Some(0), true);
+    press(&mut home, KeyCode::Char('k'));
+    assert_eq!((home.mode, home.filtered_units.state.selected()), (Mode::ServiceList, Some(3)));
+    press(&mut home, KeyCode::Char('j'));
+    assert_eq!((home.mode, home.filtered_units.state.selected()), (Mode::ServiceList, Some(0)));
+  }
+
+  #[test]
+  fn logs_open_once_loaded() {
     let mut home = owned_units(only("alice"), PackageUnits::Hidden);
-    home.mode = Mode::Search;
-    assert!(matches!(&home.handle_key_events(control('o'))[..], [Action::Render]));
+    let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE);
+    assert!(matches!(&home.handle_key_events(key)[..], [Action::Render]));
 
     home.logs = vec![LogEntry::plain("started")];
-    let actions = home.handle_key_events(control('o'));
-    assert!(matches!(&actions[..], [Action::OpenLogsInPager { logs }] if logs == &["started"]));
+    assert!(matches!(&home.handle_key_events(key)[..], [Action::OpenLogsInPager { logs }] if logs == &["started"]));
   }
 
   #[test]
@@ -4440,30 +4399,33 @@ mod tests {
     }
 
     #[test]
-    fn search_header_handles_narrow_terminals() {
+    fn search_line_handles_narrow_terminals() {
       let mut home = fixture();
       let mut terminal = Terminal::new(TestBackend::new(120, 15)).unwrap();
-      for mode in [Mode::ServiceList, Mode::Search] {
-        home.mode = mode;
-        home.input = Input::default().with_value("ssh".to_string());
-        for height in [15, 2, 1, 0, 15] {
-          for width in [120].into_iter().chain((0..=27).rev()).chain([120]) {
-            terminal.backend_mut().resize(width, height);
-            terminal.draw(|frame| home.render(frame, frame.area())).unwrap();
-            let header: String =
-              terminal.backend().buffer().content.iter().take(width as usize).map(|cell| cell.symbol()).collect();
-            assert_eq!(
-              header.contains("Press ? or F1 for help"),
-              width >= 26 && height > 0,
-              "terminal size {width}x{height}"
-            );
-            if mode == Mode::Search && width > 2 && height > 2 {
-              let cursor = terminal.get_cursor_position().unwrap();
-              assert!(home.search_panel.inner(Margin::new(1, 1)).contains(cursor));
-            }
+      home.mode = Mode::Search;
+      home.input = Input::default().with_value("a-long-unit-name".to_string());
+      for height in [15, 2, 1, 0, 15] {
+        for width in [120].into_iter().chain((0..=40).rev()).chain([120]) {
+          terminal.backend_mut().resize(width, height);
+          terminal.draw(|frame| home.render(frame, frame.area())).unwrap();
+          let cursor = terminal.get_cursor_position().unwrap();
+          if height > 0 && width == 120 {
+            assert_eq!(cursor, Position::new(17, height - 1));
+          }
+          if height > 0 && width > 0 {
+            assert!(cursor.x < width && cursor.y < height, "cursor {cursor} on {width}x{height}");
           }
         }
       }
+    }
+
+    #[test]
+    fn search_kept_after_enter() {
+      let mut home = fixture();
+      home.input = Input::default().with_value("ssh".to_string());
+      home.refresh_filtered_units();
+      let terminal = render(&mut home, 120, 12);
+      insta::assert_snapshot!(terminal.backend());
     }
 
     #[test]

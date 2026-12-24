@@ -1,0 +1,16 @@
+---
+source: crates/systemctl-tui/src/components/home.rs
+expression: terminal.backend()
+---
+"╭─Units (1 hidden)─────────────────────╮╭─Details──────────────────────────────────────────────────────────────────────╮"
+"│ssh                                   ││Description: ssh.service description [?]                                      │"
+"│                                      ││     Active: active (running)                                                 │"
+"│                                      ││ Enablement: enabled · global                                                 │"
+"│                                      ││  Unit file: /etc/systemd/system/ssh.service                                  │"
+"│                                      │╰──────────────────────────────────────────────────────────────────────────────╯"
+"│                                      │╭─Logs — ssh.service [newest first; ctrl+r to reverse]─────────────────────────╮"
+"│                                      ││                                                                              │"
+"│                                      ││                                                                              │"
+"│                                      ││                                                                              │"
+"╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯"
+"/ssh (clear: esc) | Commands: enter | Logs: o | User: u | Packages: p | Filter: f ● | Edit: e/E | View: Help: ? | v0.9.2"

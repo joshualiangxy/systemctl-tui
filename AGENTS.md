@@ -28,9 +28,9 @@ sleep 2
 
 # Send keystrokes
 tmux send-keys -t sctui-test 'j'       # navigate down
-tmux send-keys -t sctui-test 'C-f'     # ctrl+f to open search
+tmux send-keys -t sctui-test '/'       # / to open search
 tmux send-keys -t sctui-test 'docker'  # type search query
-tmux send-keys -t sctui-test 'Escape'  # close search/dialog
+tmux send-keys -t sctui-test 'Enter'   # back to the list, keeping the search
 tmux send-keys -t sctui-test 'Enter'   # open actions dialog
 tmux send-keys -t sctui-test '?'       # help screen
 tmux send-keys -t sctui-test 'q'       # quit
@@ -66,7 +66,7 @@ When validating changes, run through these scenarios:
 
 - **Launch**: app starts and renders without crashing
 - **Navigation**: `j`/`k`/`G`/`g` move the selection
-- **Search**: `Ctrl+f` or `/` opens search, typing filters the list, `Escape` clears
+- **Search**: `/` opens search on the bottom line, typing filters the list, `Enter` keeps the search and `Escape` clears it
 - **Help screen**: `?` or `F1` opens, `Escape` closes
 - **Actions dialog**: `Enter` opens, `Escape` closes
 - **Resize**: shrink and grow the terminal (including very small sizes like 40x15)

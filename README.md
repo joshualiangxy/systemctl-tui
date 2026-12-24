@@ -94,7 +94,7 @@ This is a fork of [rgwood/systemctl-tui](https://github.com/rgwood/systemctl-tui
 
 - [Filtering by user and origin](#whose-units-are-listed)
 - [Services and their timers in one row](#timers)
-- `Ctrl+J` / `Ctrl+K` to move through the units and `Ctrl+O` to open the selected unit's logs in a pager, all without leaving the search bar
+- Vim-style search: the keys work on the unit list from the start, and `/` opens a search on the bottom line. `Enter` keeps the search and goes back to the list, `Esc` clears it
 
 The packages and install commands above are the original's. To install the fork, run:
 
@@ -106,8 +106,8 @@ cargo install --locked --git https://github.com/joshualiangxy/systemctl-tui syst
 
 At first the list has only units that run as you, and leaves out units that came with packages. Its title says how many are hidden.
 
-- Press `u` (or `F3`, which also works while searching) to choose another user, or all of them. System units run as root unless their unit file says otherwise.
-- Press `p` (or `F4`) to show or hide package units: those that aren't from a file someone put in `/etc/systemd/system`, `/etc/systemd/user` or `~/.config/systemd/user`. That includes units that systemd generates.
+- Press `u` to choose another user, or all of them. System units run as root unless their unit file says otherwise.
+- Press `p` to show or hide package units: those that aren't from a file someone put in `/etc/systemd/system`, `/etc/systemd/user` or `~/.config/systemd/user`. That includes units that systemd generates.
 
 To start with other choices, pass `--user` and `--packages`:
 

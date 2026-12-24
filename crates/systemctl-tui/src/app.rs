@@ -257,7 +257,6 @@ async fn run_in_terminal(
 
 /// Drop out of the TUI, show `contents` in the user's pager via a temp file named `file_name`,
 /// then restore the TUI. Replaces `event` with a fresh handler (the old one is stopped).
-/// Focus goes back to the search bar if it was there, and to the unit list otherwise.
 async fn show_in_pager(
   home: Arc<Mutex<Home>>,
   terminal: &TerminalHandler,
@@ -266,10 +265,6 @@ async fn show_in_pager(
   file_name: &str,
   contents: &str,
 ) -> Result<()> {
-  let return_mode = match home.lock().await.mode {
-    Mode::Search => Mode::Search,
-    _ => Mode::ServiceList,
-  };
   event.stop();
   let mut tui = terminal.tui.lock().await;
   tui.exit()?;
@@ -287,7 +282,7 @@ async fn show_in_pager(
         tui.enter()?;
         tui.clear()?;
         *event = EventHandler::new(home, action_tx.clone());
-        action_tx.send(Action::EnterMode(return_mode))?;
+        action_tx.send(Action::EnterMode(Mode::ServiceList))?;
       },
       Err(e) => {
         tui.enter()?;

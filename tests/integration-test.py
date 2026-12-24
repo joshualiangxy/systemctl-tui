@@ -159,7 +159,7 @@ def test_startup_and_browse(binary: str, host: str | None) -> None:
     check("app launches and renders", wait_for(lambda: "Units" in capture()))
     check("services listed", wait_for(lambda: ".service" in capture() or "Details" in capture()))
 
-    # navigate: initial mode is Search, Down selects the first unit
+    # navigate
     send_keys("Down")
     time.sleep(1)
     check("selection shows details", "Description:" in capture(), capture())
@@ -224,8 +224,7 @@ def test_timer_browsing(binary: str, host: str | None) -> None:
     start_app(binary, host, ["--scope", "global", "--limit-units", "systemd-tmpfiles-clean.timer"])
     check("timer is listed with its type marker", wait_for(lambda: "[T] systemd-tmpfiles-clean" in capture()), capture())
 
-    # Initial focus is in Search; Down moves focus into the unit list and starts
-    # the lazy runtime-property fetch for the selected timer.
+    # Selecting the timer starts the lazy fetch of its runtime properties.
     send_keys("Down")
     check("timer target is shown", wait_for(lambda: "systemd-tmpfiles-clean.service" in capture()), capture())
     check("computed next trigger is shown", wait_for(lambda: "Next trigger:" in capture()), capture())
@@ -251,22 +250,19 @@ def test_owners_and_folded_timers(binary: str, host: str | None) -> None:
     )
     check("package units start hidden", wait_for(lambda: "Units for root (2 hidden)" in capture()), capture())
 
-    send_keys("F4")
-    check("F4 shows package units", wait_for(lambda: f"│{unit}" in capture()), capture())
+    send_keys("p")
+    check("p shows package units", wait_for(lambda: f"│{unit}" in capture()), capture())
     row = next((l for l in capture().splitlines() if l.startswith(f"│{unit}")), "")
     check("service row shows its schedule", "every 1d" in row, row)
     check("timer has no row of its own", "[T]" not in capture(), capture())
     check("details show the timer", wait_for(lambda: f"Timer: {unit}.timer" in capture()), capture())
     check("details show its next trigger", wait_for(lambda: "Next trigger:" in capture()), capture())
 
-    # Focus is still in the search bar here
     check("logs loaded", wait_for(lambda: "systemd[" in capture() or "No " in capture()), capture())
-    send_keys("C-o")
-    check("ctrl+o opens the logs in a pager", wait_for(lambda: "Units for root" not in capture()), capture())
+    send_keys("o")
+    check("o opens the logs in a pager", wait_for(lambda: "Units for root" not in capture()), capture())
     send_keys("q")
     check("closing the pager returns to the TUI", wait_for(lambda: "Units for root" in capture()), capture())
-    type_text("tmpfiles")
-    check("typing still goes to the search bar", wait_for(lambda: "│tmpfiles" in capture()), capture())
 
     send_keys("Enter")
     check("service menu opens", wait_for(lambda: f"Commands for {unit}.service" in capture()), capture())
@@ -278,20 +274,30 @@ def test_owners_and_folded_timers(binary: str, host: str | None) -> None:
     send_keys("Escape")
 
 
-def test_search_navigation(binary: str, host: str | None) -> None:
-    """Ctrl+J and Ctrl+K move through the units while the search bar has focus."""
-    print("search navigation:")
+def test_search(binary: str, host: str | None) -> None:
+    """`/` searches on the bottom line; j and k move through the units otherwise."""
+    print("search:")
     start_app(
         binary, host, ["--scope", "global", "--limit-units", "systemd-journald.service", "systemd-tmpfiles-clean.timer"]
     )
     title = lambda name: lambda: f"Logs — {name}" in capture()
+    bottom_line = lambda: capture().rstrip("\n").splitlines()[-1]
     check("first unit is selected", wait_for(title("systemd-journald.service")), capture())
-    send_keys("C-j")
-    check("ctrl+j selects the next unit", wait_for(title("systemd-tmpfiles-clean.timer")), capture())
-    send_keys("C-k")
-    check("ctrl+k selects the previous unit", wait_for(title("systemd-journald.service")), capture())
-    type_text("journald")
-    check("typing still goes to the search bar", wait_for(lambda: "│journald" in capture()), capture())
+    check("no search at first", bottom_line().startswith("Search: /"), bottom_line())
+    send_keys("j")
+    check("j selects the next unit", wait_for(title("systemd-tmpfiles-clean.timer")), capture())
+    send_keys("k")
+    check("k selects the previous unit", wait_for(title("systemd-journald.service")), capture())
+
+    send_keys("/")
+    type_text("tmpfiles")
+    check("search is typed on the bottom line", wait_for(lambda: bottom_line().startswith("/tmpfiles ")), capture())
+    check("search filters the units", wait_for(lambda: "│systemd-journald" not in capture()), capture())
+    send_keys("Enter")
+    check("enter keeps the search", wait_for(lambda: "/tmpfiles (clear: esc)" in bottom_line()), capture())
+    send_keys("Escape")
+    check("escape clears the search", wait_for(lambda: "│systemd-journald" in capture()), capture())
+    check("the usual hints are back", bottom_line().startswith("Search: /"), bottom_line())
 
 
 def test_mouse(binary: str, host: str | None) -> None:
@@ -302,10 +308,6 @@ def test_mouse(binary: str, host: str | None) -> None:
     print("mouse interactions:")
     start_app(binary, host)
     wait_for(lambda: "Units" in capture())
-    # initial mode is Search; leave it so plain keys like 'f' below aren't typed into the box
-    send_keys("Escape")
-    time.sleep(0.3)
-
     def service_rows(lines: list[str] | None = None) -> list[int]:
         """0-based row indices of visible, non-empty service list entries (left ~29 cols)."""
         rows = []
@@ -328,7 +330,7 @@ def test_mouse(binary: str, host: str | None) -> None:
     # click/wheel/drag checks below aren't at the mercy of whichever unit happens to be visible.
     # systemd-journald.service is a real (non-alias) unit that has logged on any systemd machine
     # (see test_logs).
-    send_keys("C-f")
+    send_keys("/")
     type_text("systemd-journald")
 
     def systemd_journald_row() -> int | None:
@@ -341,7 +343,7 @@ def test_mouse(binary: str, host: str | None) -> None:
     # Wait for the filtered row itself rather than a fixed delay. Remote queries can take long
     # enough that a sleep which is generous on one CI runner still races on another.
     wait_for(lambda: systemd_journald_row() is not None)
-    send_keys("Escape")
+    send_keys("Enter")
     # Click the exact "systemd-journald" row rather than taking the first fuzzy match: the list
     # also contains the systemd-journald@ template unit (empty description, no logs), and fuzzy
     # ranking put it first on some distros, breaking every check below.
@@ -455,13 +457,13 @@ def test_no_dropped_keystrokes(binary: str, host: str | None) -> None:
     for ms in (30, 10):
         start_app(binary, host)
         wait_for(lambda: "Units" in capture())
-        send_keys(*text, delay=ms / 1000)
+        send_keys("/", *text, delay=ms / 1000)
         time.sleep(2)
-        search_line = capture().splitlines()[1] if len(capture().splitlines()) > 1 else ""
+        search_line = capture().rstrip("\n").splitlines()[-1]
         check(
             f"no dropped keys at {ms}ms intervals",
-            text in search_line.replace("│", "").strip(),
-            f"search box: {search_line!r}",
+            search_line.startswith(f"/{text} "),
+            f"search line: {search_line!r}",
         )
 
 
@@ -469,9 +471,6 @@ def test_clean_exit(binary: str, host: str | None) -> None:
     print("clean exit:")
     start_app(binary, host)
     wait_for(lambda: "Units" in capture())
-    # initial mode is Search where q would be typed into the box; Escape first
-    send_keys("Escape")
-    time.sleep(0.5)
     send_keys("q")
     # the pane dies when the app exits, so the session disappears
     check("q exits the app", wait_for(lambda: not app_alive(), timeout=10))
@@ -495,6 +494,7 @@ def test_user_bus_is_user_bus(binary: str, host: str) -> None:
     screen = wait_for(lambda: "sctui-test" in capture() and "sctui-user-test" in capture())
     check("both sctui units listed", screen, capture())
 
+    send_keys("/")
     type_text("user")
     time.sleep(1)
     send_keys("Down")
@@ -853,7 +853,7 @@ def main() -> int:
         run_test(test_logs, args.binary, args.host)
         run_test(test_timer_browsing, args.binary, args.host)
         run_test(test_owners_and_folded_timers, args.binary, args.host)
-        run_test(test_search_navigation, args.binary, args.host)
+        run_test(test_search, args.binary, args.host)
         run_test(test_mouse, args.binary, args.host)
         if not args.remote_suite:
             run_test(test_no_dropped_keystrokes, args.binary, args.host)
