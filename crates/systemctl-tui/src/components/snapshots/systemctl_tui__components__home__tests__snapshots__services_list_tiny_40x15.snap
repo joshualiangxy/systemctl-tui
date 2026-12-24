@@ -16,4 +16,4 @@ expression: terminal.backend()
 "│                            ││        │"
 "│                            ││        │"
 "╰────────────────────────────╯╰────────╯"
-"Search: / | Commands: e Help: ? | v0.9.2"
+"Search: / | Logs: o     Help: ? | v0.9.2"

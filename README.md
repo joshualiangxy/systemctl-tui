@@ -106,8 +106,11 @@ cargo install --locked --git https://github.com/joshualiangxy/systemctl-tui syst
 
 At first the list has only units that run as you, and leaves out units that came with packages. Its title says how many are hidden.
 
-- Press `u` to choose another user, or all of them. System units run as root unless their unit file says otherwise.
-- Press `p` to show or hide package units: those that aren't from a file someone put in `/etc/systemd/system`, `/etc/systemd/user` or `~/.config/systemd/user`. That includes units that systemd generates.
+- Press `u` to choose another user, or all of them. Besides you and the user you're showing, the menu has only users with units to show, so to find those that only packages' units run as, press `p` first.
+  - System units run as root unless their unit file says otherwise. Unit templates (hidden unless you turn them on with `f`) always count as root's, or as yours for user units.
+  - For other users, you only see system units that run as them. To see those they run with `systemctl --user`, run systemctl-tui as that user.
+  - With `sudo` you are root, so the list starts with root's units. To start with your own system units, add `--user <your name>`.
+- Press `p` to show or hide package units: those that aren't from a file someone put in `/etc/systemd`, `/usr/local/lib/systemd` or `~/.config/systemd`. That includes units that systemd generates.
 
 To start with other choices, pass `--user` and `--packages`:
 
@@ -115,11 +118,11 @@ To start with other choices, pass `--user` and `--packages`:
 # Root's units, without those from packages
 systemctl-tui --user root
 
-# Everything
+# All system services and timers, and your own user ones
 systemctl-tui --user all --packages
 ```
 
-`--filter` and `--limit-units` only pick from the units these leave in, so add `--user all --packages` to look for a unit anywhere on the system.
+Searching, `--scope`, `--filter` and `--limit-units` only look at the units these leave in, so add `--user all --packages` to also find units of packages and other users.
 
 ## Timers
 
@@ -132,14 +135,17 @@ A timer has its own row, marked `[T]`, when the unit it starts isn't listed.
 Press `f` to filter the unit list by type, activation, enablement and load state. To start with a filter already applied, pass `--filter`:
 
 ```sh
-# Just the failed units
+# Your own failed units
 systemctl-tui --filter failed
 
-# Failed timers only
-systemctl-tui --filter failed,timers
+# Failed services and timers of packages and other users too
+systemctl-tui --user all --packages --filter failed
+
+# The same, but only timers
+systemctl-tui --user all --packages --filter failed,timers
 ```
 
-Within each category, only the statuses you list are shown. Categories you don't mention keep their defaults. This pairs nicely with an alias, like `alias stf='systemctl-tui --filter failed'`.
+Within each category, only the statuses you list are shown. Categories you don't mention keep their defaults. This pairs nicely with an alias, like `alias stf='systemctl-tui --user all --packages --filter failed'`.
 
 ## Remote hosts
 

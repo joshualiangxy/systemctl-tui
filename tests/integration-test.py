@@ -91,7 +91,8 @@ def start_app(binary: str, host: str | None, extra_args: list[str] | None = None
     cmd = " ".join(f"'{a}'" for a in args)
     # tmux's server may have started before a shim was prepended to PATH (e.g. by
     # remote-matrix.py); wrap with `env` so the pane picks up the current PATH.
-    cmd = f"env 'PATH={os.environ.get('PATH', '')}' {cmd}"
+    # The editor is disabled so that a key gone astray can't edit a real unit.
+    cmd = f"env 'PATH={os.environ.get('PATH', '')}' SYSTEMD_EDITOR=false {cmd}"
     tmux("new-session", "-d", "-s", SESSION, "-x", "120", "-y", "40", cmd)
 
 
@@ -218,6 +219,25 @@ def test_logs(binary: str, host: str | None) -> None:
     check("app still alive", app_alive())
 
 
+def test_keys_typed_while_a_pager_opens(binary: str, host: str | None) -> None:
+    """They're dropped, rather than acting on the list or being carried out once the pager closes."""
+    print("keys typed while a pager opens:")
+    start_app(binary, host, ["--limit-units", "systemd-journald.service"])
+    wait_for(lambda: "Details" in capture())
+    send_keys("Down")
+    # v does nothing until the path has loaded
+    wait_for(lambda: "Unit file: /" in capture())
+    # In one go, so the app reads the q too, which would quit it
+    type_text("vq")
+    check("pager shows the unit file", wait_for(lambda: "[Unit]" in capture()), capture())
+    time.sleep(0.5)
+    check("pager stays open", "[Unit]" in capture(), capture())
+    send_keys("q")
+    check("app is back", wait_for(lambda: "Unit file:" in capture()), capture())
+    time.sleep(1)
+    check("app still alive", app_alive() and "Unit file:" in capture(), capture())
+
+
 def test_timer_browsing(binary: str, host: str | None) -> None:
     """Exercise real timer discovery, runtime properties, and the timer-specific menu."""
     print("timers:")
@@ -342,8 +362,10 @@ def test_mouse(binary: str, host: str | None) -> None:
 
     # Wait for the filtered row itself rather than a fixed delay. Remote queries can take long
     # enough that a sleep which is generous on one CI runner still races on another.
-    wait_for(lambda: systemd_journald_row() is not None)
     send_keys("Enter")
+    # The row moves with each letter typed, so wait for the whole search too. The bottom line only
+    # looks like this after Enter.
+    wait_for(lambda: "/systemd-journald (clear: esc)" in capture() and systemd_journald_row() is not None)
     # Click the exact "systemd-journald" row rather than taking the first fuzzy match: the list
     # also contains the systemd-journald@ template unit (empty description, no logs), and fuzzy
     # ranking put it first on some distros, breaking every check below.
@@ -851,6 +873,7 @@ def main() -> int:
     try:
         run_test(test_startup_and_browse, args.binary, args.host)
         run_test(test_logs, args.binary, args.host)
+        run_test(test_keys_typed_while_a_pager_opens, args.binary, args.host)
         run_test(test_timer_browsing, args.binary, args.host)
         run_test(test_owners_and_folded_timers, args.binary, args.host)
         run_test(test_search, args.binary, args.host)

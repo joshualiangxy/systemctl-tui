@@ -14,6 +14,9 @@ struct Args {
   #[command(subcommand)]
   command: Option<Commands>,
   /// The scope of the services to display. Defaults to "all" normally and "global" on WSL
+  ///
+  /// Only units that `--user` and `--packages` leave in are shown, so add `--user all --packages` to
+  /// see all the services and timers in that scope.
   #[clap(short, long)]
   scope: Option<Scope>,
   /// Disable file logging (logs are enabled by default)
@@ -25,6 +28,9 @@ struct Args {
     )]
   no_log: bool,
   /// Limit view to only these unit files
+  ///
+  /// Only units that `--user` and `--packages` leave in are shown, so add `--user all --packages` to
+  /// also see those of packages and other users.
   #[clap(short, long, default_values_t = ["*.service".to_string(), "*.timer".to_string()], num_args=1..)]
   limit_units: Vec<String>,
   /// Manage a remote host over SSH (e.g. user@hostname). Requires systemd-stdio-bridge on the remote host.
@@ -40,6 +46,9 @@ struct Args {
   /// shown; categories you don't mention keep their defaults. So `--filter failed` shows failed units
   /// of any type, and `--filter failed,timers` shows failed timers. `templates` and `not-found` units
   /// are hidden unless you list them.
+  ///
+  /// Only units that `--user` and `--packages` leave in are shown, so add `--user all --packages` to
+  /// also see failed units of packages and other users.
   #[clap(
     short,
     long,
@@ -48,11 +57,12 @@ struct Args {
       .map(|label| UnitStatus::from_label(&label).expect("clap only accepts known labels")),
   )]
   filter: Vec<UnitStatus>,
-  /// Only show units that run as this user, or `all`. Defaults to you (with `--host`, to the user
-  /// you log in as)
+  /// Only show units that run as this user, or `all`. Defaults to you (root with sudo; with
+  /// `--host`, the user you log in as)
   ///
   /// You can still choose another user in the TUI (`u`). System units run as root unless their unit
-  /// file says otherwise.
+  /// file says otherwise. For users other than you, only system units are shown: to see those they run
+  /// with `systemctl --user`, run systemctl-tui as that user.
   #[clap(short, long, value_parser = parse_user_filter)]
   user: Option<UserFilter>,
   /// Also show units that came with packages, rather than only those written for this machine
@@ -157,7 +167,7 @@ async fn main() -> Result<()> {
     },
   }
 
-  let _guard = initialize_logging(!args.no_log)?;
+  let log_guard = initialize_logging(!args.no_log)?;
   initialize_panic_handler();
 
   // There's probably a nicer way to do this than defining the scope enum twice, but this is fine for now
@@ -206,7 +216,9 @@ async fn main() -> Result<()> {
   ssh::teardown();
   result?;
 
-  Ok(())
+  // Returning would wait for lookups that are still running, which can take seconds
+  drop(log_guard); // writes out the log, which exiting doesn't
+  std::process::exit(0)
 }
 
 #[cfg(test)]

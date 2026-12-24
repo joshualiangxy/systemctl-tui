@@ -21,9 +21,11 @@ The full tmux test battery below is slow — only run it when explicitly asked o
 Since this is a TUI app, automated testing requires tmux to provide a virtual terminal. The general pattern:
 
 ```bash
-# Launch in a detached tmux session
+# Launch in a detached tmux session. The app starts with only your own units, and `docker` below is a
+# package's, hence --user all --packages. SYSTEMD_EDITOR makes a stray `e` harmless: it runs
+# `systemctl edit` on a real unit.
 tmux new-session -d -s sctui-test -x 120 -y 40 \
-  './target/debug/systemctl-tui 2>/tmp/sctui-stderr.log'
+  'SYSTEMD_EDITOR=false ./target/debug/systemctl-tui --user all --packages'
 sleep 2
 
 # Send keystrokes
@@ -32,14 +34,19 @@ tmux send-keys -t sctui-test '/'       # / to open search
 tmux send-keys -t sctui-test 'docker'  # type search query
 tmux send-keys -t sctui-test 'Enter'   # back to the list, keeping the search
 tmux send-keys -t sctui-test 'Enter'   # open actions dialog
+tmux send-keys -t sctui-test 'Escape'  # close it
+sleep 0.2                              # or the next key is read as Alt+key
 tmux send-keys -t sctui-test '?'       # help screen
-tmux send-keys -t sctui-test 'q'       # quit
+tmux send-keys -t sctui-test 'Escape'  # close it
+sleep 0.2                              # or the next key is read as Alt+key
 
 # Check the process is still alive (hasn't crashed)
 tmux list-panes -t sctui-test -F '#{pane_pid} #{pane_dead}'
 
 # Test terminal resize handling
-tmux resize-pane -t sctui-test -x 80 -y 24
+tmux resize-window -t sctui-test -x 80 -y 24
+
+tmux send-keys -t sctui-test 'q'       # quit, which ends the session
 
 # Clean up
 tmux kill-session -t sctui-test 2>/dev/null
@@ -50,7 +57,7 @@ Use `tmux capture-pane -t sctui-test -p` to read the rendered screen and assert 
 1. Process is still alive after each interaction
 2. `capture-pane` shows the expected content (services list, dialogs, logs)
 3. No panics or errors in stderr
-4. Process exits cleanly on `q` (note: press `Escape` first if in search mode, where `q` is just text input)
+4. Process exits cleanly on `q` (note: press `Escape` first if a search, dialog or the help screen is open, as `q` does something else there)
 
 `tests/integration-test.py` automates this checklist end-to-end (local by default, or `--host user@hostname` for remote mode; it includes a keystroke-drop regression test that manual testing tends to miss). Prefer running it over hand-rolling tmux commands.
 
@@ -70,5 +77,5 @@ When validating changes, run through these scenarios:
 - **Help screen**: `?` or `F1` opens, `Escape` closes
 - **Actions dialog**: `Enter` opens, `Escape` closes
 - **Resize**: shrink and grow the terminal (including very small sizes like 40x15)
-- **CLI flags**: `--help`, `--version`, `--scope user`, `--limit-units "*.timer"`
+- **CLI flags**: `--help`, `--version`, `--scope user`, `--user all --packages --limit-units "*.timer"`
 - **Clean exit**: `q` exits with code 0

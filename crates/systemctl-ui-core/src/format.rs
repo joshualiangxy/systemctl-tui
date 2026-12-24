@@ -86,6 +86,12 @@ pub fn summarize_schedules(schedules: &[String]) -> String {
 
 /// Shorten a normalized calendar expression: `[weekdays] year-month-day hour:minute:second [zone]`.
 fn summarize_calendar(expression: &str) -> String {
+  /// The step of a field that repeats evenly: `15` for `00/15` in a `cycle` of 60 minutes. Steps start
+  /// again with each cycle, so `00/45` isn't every 45 minutes: it's at :00 and :45 of each hour.
+  fn even_step(field: &str, cycle: u32) -> Option<u32> {
+    let step = field.strip_prefix("00/")?.parse().ok()?;
+    cycle.is_multiple_of(step).then_some(step)
+  }
   fn is_number(field: &str) -> bool {
     !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit())
   }
@@ -111,7 +117,7 @@ fn summarize_calendar(expression: &str) -> String {
   if weekdays.is_some() || date != "*-*-*" {
     return expression.into();
   }
-  if let (Some(step), "00") = (hour.strip_prefix("00/"), minute) {
+  if let (Some(step), "00") = (even_step(hour, 24), minute) {
     return format!("every {step}h");
   }
   if hour != "*" {
@@ -121,7 +127,7 @@ fn summarize_calendar(expression: &str) -> String {
     "*" => "every minute".into(),
     "00" => "hourly".into(),
     minute if is_number(minute) => format!("hourly at :{minute}"),
-    minute => match minute.strip_prefix("00/") {
+    minute => match even_step(minute, 60) {
       Some(step) => format!("every {step}min"),
       None => expression.into(),
     },
@@ -150,6 +156,10 @@ mod tests {
       ("*-*-* 08:00:00 UTC", "*-*-* 08:00:00 UTC"),
       ("Mon *-*-* *:00:00", "Mon *-*-* *:00:00"),
       ("*-*-* 02/6:00:00", "*-*-* 02/6:00:00"),
+      ("*-*-* 00/6,03:00:00", "*-*-* 00/6,03:00:00"),
+      ("*-*-* *:00/15,20:00", "*-*-* *:00/15,20:00"),
+      ("*-*-* *:00/45:00", "*-*-* *:00/45:00"),
+      ("*-*-* 00/7:00:00", "*-*-* 00/7:00:00"),
     ] {
       assert_eq!(summarize_schedules(&[format!("OnCalendar={expression}")]), expected);
     }

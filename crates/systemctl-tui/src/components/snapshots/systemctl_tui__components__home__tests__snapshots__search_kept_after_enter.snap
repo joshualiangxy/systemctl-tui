@@ -13,4 +13,4 @@ expression: terminal.backend()
 "│                                      ││                                                                              │"
 "│                                      ││                                                                              │"
 "╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯"
-"/ssh (clear: esc) | Commands: enter | Logs: o | User: u | Packages: p | Filter: f ● | Edit: e/E | View: Help: ? | v0.9.2"
+"/ssh (clear: esc) | Commands: enter | Logs: o | User: u | Packages: p | Filter: f ● | Quit: q | View: v Help: ? | v0.9.2"

@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use anyhow::Result;
 use crossterm::event::{Event as CrosstermEvent, KeyEvent, KeyEventKind, MouseEvent};
 use futures::{FutureExt, StreamExt};
 use tokio::{
@@ -8,10 +9,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-  action::Action,
-  components::{home::Home, Component},
-};
+use crate::{action::Action, components::home::Home};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
@@ -46,6 +44,10 @@ impl EventHandler {
         let crossterm_event = reader.next().fuse();
         tokio::select! {
           _ = _cancellation_token.cancelled() => {
+            // Drop what crossterm has already read: the next handler would get it. Only through this
+            // reader: `crossterm::event::poll` can swallow the signal that stops the reader's thread,
+            // which would then take keys from the program that has the terminal.
+            while let Some(Some(Ok(_))) = reader.next().now_or_never() {}
             break;
           }
           maybe_event = crossterm_event => {
@@ -77,7 +79,7 @@ impl EventHandler {
             event_tx.send(Event::RefreshTick).unwrap();
           },
           event = event_rx.recv() => {
-            let actions = home.lock().await.handle_events(event);
+            let actions = home.lock().await.handle_event_now(event);
             for action in actions {
               action_tx.send(action).unwrap();
             }
@@ -90,5 +92,13 @@ impl EventHandler {
 
   pub fn stop(&mut self) {
     self.cancellation_token.cancel();
+  }
+
+  /// Stop, and wait until nothing here reads the terminal any more, so that another program can.
+  /// What was typed until then is dropped.
+  pub async fn stop_for_program(&mut self) -> Result<()> {
+    self.stop();
+    (&mut self.task).await?;
+    Ok(())
   }
 }

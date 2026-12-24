@@ -9,13 +9,10 @@ use tracing::debug;
 
 use crate::{
   action::Action,
-  components::{
-    home::{Home, Mode},
-    Component,
-  },
+  components::{home::Home, Component},
   event::EventHandler,
   systemd::{get_all_services, running_as_root, Scope, UnitId, UnitScope},
-  terminal::TerminalHandler,
+  terminal::{TerminalHandler, Tui},
 };
 
 pub struct App {
@@ -90,6 +87,7 @@ impl App {
           _ => debug!("action: {:?}", action),
         }
 
+        // `Action::is_for_app` lists the actions handled here
         match action {
           Action::Render => terminal.render().await,
           Action::DebouncedRender => debounce_tx.send(Action::Render).unwrap(),
@@ -118,10 +116,9 @@ impl App {
                 action_tx.send(Action::RefreshUnitRuntimeInfo(unit))?;
                 action_tx.send(Action::RefreshServices)?;
                 action_tx.send(Action::RefreshUnitFiles)?;
-                action_tx.send(Action::EnterMode(Mode::ServiceList))?;
               },
               // run_in_terminal already paused so the user could read systemctl's own error
-              Ok(_) => action_tx.send(Action::EnterMode(Mode::ServiceList))?,
+              Ok(_) => {},
               Err(e) => action_tx.send(Action::EnterError(format!("Failed to run `systemctl edit`: {e}")))?,
             }
           },
@@ -158,9 +155,8 @@ impl App {
             if std::env::var_os("SYSTEMD_LESS").is_none() {
               cmd.env("SYSTEMD_LESS", "RSMK");
             }
-            match run_in_terminal(self.home.clone(), &terminal, &mut event, &action_tx, cmd, None).await? {
-              Ok(_) => action_tx.send(Action::EnterMode(Mode::ServiceList))?,
-              Err(e) => action_tx.send(Action::EnterError(format!("Failed to run `systemctl cat`: {e}")))?,
+            if let Err(e) = run_in_terminal(self.home.clone(), &terminal, &mut event, &action_tx, cmd, None).await? {
+              action_tx.send(Action::EnterError(format!("Failed to run `systemctl cat`: {e}")))?;
             }
           },
           Action::OpenLogsInPager { logs } => {
@@ -175,9 +171,9 @@ impl App {
             .await?;
           },
           _ => {
-            if let Some(_action) = self.home.lock().await.dispatch(action) {
-              action_tx.send(_action)?
-            };
+            for action in self.home.lock().await.carry_out(action) {
+              action_tx.send(action)?;
+            }
           },
         }
       }
@@ -214,10 +210,30 @@ fn systemctl_command(unit: &UnitId, verb: &[&str]) -> Command {
 fn failure_hint(unit: &UnitId) -> Option<String> {
   (unit.scope == UnitScope::Global && !running_as_root()).then(|| {
     format!(
-      "Editing system units usually needs root. Try `sudo systemctl edit {}`, or run systemctl-tui with sudo.",
+      "Editing system units usually needs root. Try `sudo systemctl edit {}`, or run systemctl-tui with sudo. \
+       It then starts with root's own units: press u and p to show others.",
       unit.name
     )
   })
+}
+
+/// Go back to the TUI's unit list after running something else in the terminal. Replaces `event` with
+/// a fresh handler (the old one is stopped).
+async fn restore_tui(
+  tui: &mut Tui,
+  home: Arc<Mutex<Home>>,
+  event: &mut EventHandler,
+  action_tx: &mpsc::UnboundedSender<Action>,
+) -> Result<()> {
+  tui.enter()?;
+  tui.clear()?;
+  // Before any key is read: an action sent to switch to the list could arrive after the user has
+  // opened something, and close it
+  for action in home.lock().await.return_from_program() {
+    action_tx.send(action)?;
+  }
+  *event = EventHandler::new(home, action_tx.clone());
+  Ok(())
 }
 
 /// Drop out of the TUI and run an interactive command (an editor, a pager) in the terminal,
@@ -234,7 +250,7 @@ async fn run_in_terminal(
   mut cmd: Command,
   failure_hint: Option<String>,
 ) -> Result<std::io::Result<ExitStatus>> {
-  event.stop();
+  event.stop_for_program().await?;
   let mut tui = terminal.tui.lock().await;
   tui.exit()?;
 
@@ -249,9 +265,7 @@ async fn run_in_terminal(
     }
   }
 
-  tui.enter()?;
-  tui.clear()?;
-  *event = EventHandler::new(home, action_tx.clone());
+  restore_tui(&mut tui, home, event, action_tx).await?;
   Ok(status)
 }
 
@@ -265,31 +279,20 @@ async fn show_in_pager(
   file_name: &str,
   contents: &str,
 ) -> Result<()> {
-  event.stop();
+  event.stop_for_program().await?;
   let mut tui = terminal.tui.lock().await;
   tui.exit()?;
 
   let temp_path = std::env::temp_dir().join(file_name);
   if let Err(e) = std::fs::write(&temp_path, contents) {
-    tui.enter()?;
-    tui.clear()?;
-    *event = EventHandler::new(home, action_tx.clone());
+    restore_tui(&mut tui, home, event, action_tx).await?;
     action_tx.send(Action::EnterError(format!("Failed to write temp file: {e}")))?;
   } else {
     let pager = std::env::var("PAGER").unwrap_or_else(|_| "less".to_string());
-    match Command::new(&pager).arg(&temp_path).status() {
-      Ok(_) => {
-        tui.enter()?;
-        tui.clear()?;
-        *event = EventHandler::new(home, action_tx.clone());
-        action_tx.send(Action::EnterMode(Mode::ServiceList))?;
-      },
-      Err(e) => {
-        tui.enter()?;
-        tui.clear()?;
-        *event = EventHandler::new(home, action_tx.clone());
-        action_tx.send(Action::EnterError(format!("Failed to open pager `{pager}`: {e}")))?;
-      },
+    let status = Command::new(&pager).arg(&temp_path).status();
+    restore_tui(&mut tui, home, event, action_tx).await?;
+    if let Err(e) = status {
+      action_tx.send(Action::EnterError(format!("Failed to open pager `{pager}`: {e}")))?;
     }
     let _ = std::fs::remove_file(&temp_path);
   }

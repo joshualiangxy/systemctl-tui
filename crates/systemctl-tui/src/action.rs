@@ -1,10 +1,8 @@
-use std::collections::HashMap;
-
 use crate::{
   components::home::{Mode, UserFilter},
   journal::LogEntry,
   systemd::{ServiceList, UnitFile, UnitId, UnitRuntimeInfo},
-  unit_details::UnitDetails,
+  unit_details::UnitDetailsLookup,
 };
 
 #[derive(Debug, Clone)]
@@ -21,7 +19,10 @@ pub enum Action {
   RefreshStatusFilterMenu,
   // Look up every unit's user, origin and timer schedules
   RefreshUnitDetails,
-  SetUnitDetails(Result<HashMap<UnitId, UnitDetails>, String>),
+  // The same for only the units that haven't been looked up yet
+  LookUpNewUnits,
+  // With `report_error`, tells the user if the lookup failed, rather than only logging it
+  SetUnitDetails { lookup: UnitDetailsLookup, report_error: bool },
   SetUserFilter(UserFilter),
   TogglePackageUnits,
   SetServices(ServiceList),
@@ -30,6 +31,8 @@ pub enum Action {
   EnterError(String),
   ServicesRefreshFailed(String),
   CancelTask,
+  // The task shown by `Mode::Processing` succeeded
+  FinishTask,
   ToggleHelp,
   SetUnitFilePath { unit: UnitId, path: Result<String, String> },
   SetUnitRuntimeInfo { unit: UnitId, info: Box<UnitRuntimeInfo> },
@@ -58,4 +61,18 @@ pub enum Action {
   ViewUnit(UnitId),
   OpenLogsInPager { logs: Vec<String> },
   Noop,
+}
+
+impl Action {
+  /// Whether [`App`](crate::app::App) carries this out itself, as it needs the terminal. All others
+  /// go to `Home::dispatch`. Keep this in step with the `match` in `App::run`.
+  pub fn is_for_app(&self) -> bool {
+    matches!(self, Action::Quit | Action::Render | Action::DebouncedRender | Action::Noop | Action::Resize(..))
+      || self.opens_program()
+  }
+
+  /// Whether this opens an editor or pager, which takes the terminal over
+  pub fn opens_program(&self) -> bool {
+    matches!(self, Action::EditUnit { .. } | Action::ViewUnit(_) | Action::OpenLogsInPager { .. })
+  }
 }
